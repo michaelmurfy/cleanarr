@@ -8,6 +8,7 @@ Cleanarr is a FastAPI + React app that reclaims disk from Radarr/Sonarr using wa
 - `backend/app/services/`: HTTP clients for each external app.
 - `backend/tests/`: pytest. `conftest.py` must set `DATA_DIR` **before** importing `app` (`config` and `db` pin paths at import).
 - `frontend/src/`: Vite + React 19. Almost everything lives in `App.tsx`; `api.ts` is the client.
+- `frontend/src/*.test.ts(x)`: Vitest + Testing Library in jsdom; `src/test/http.ts` stubs `fetch` per route.
 - `frontend/public/`: icons and the web manifest, copied to the bundle root by Vite. Generated, not hand-edited.
 - Docker image: Node 24 builds the UI, Python 3.15 serves it from `backend/static`. Entrypoint drops to `PUID`/`PGID`.
 
@@ -16,12 +17,12 @@ Cleanarr is a FastAPI + React app that reclaims disk from Radarr/Sonarr using wa
 ```bash
 make test                         # backend suite in a throwaway container
 cd backend && pip install -r requirements-dev.txt && pytest --cov=app
-cd frontend && npm ci && npm run typecheck && npm run build
+cd frontend && npm ci && npm run typecheck && npm test && npm run build
 ```
 
 Local run: API `uvicorn app.main:app --reload --port 7585` from `backend/`; UI `npm run dev` from `frontend/` (Vite proxies `/api` to 7585). Docker: `make up` (optional `make env` copies `.env.example`).
 
-CI (`.github/workflows/ci.yml`) runs backend pytest + frontend typecheck/build on every push and PR. Python 3.15, Node 24.
+CI (`.github/workflows/ci.yml`) runs backend pytest, frontend Vitest and frontend typecheck/build on every push and PR. Python 3.15, Node 24.
 
 ## Domain rules (do not regress)
 
