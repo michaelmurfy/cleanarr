@@ -17,6 +17,9 @@
   <ExtraSearchTerms>radarr sonarr seerr overseerr jellyseerr tautulli jellyfin plex emby tracearr jellystat disk cleanup unwatched</ExtraSearchTerms>
   <Requires>A Radarr or Sonarr library, plus Tautulli, Tracearr, or Jellystat for watch history. Seerr is optional.</Requires>
   <Changes><![CDATA[
+## 2026.1210.0
+- chore(deps): upgrade dependencies to latest (28 packages) - 2026/12/10 (11fd0b8)
+
 ## 2026.1130.0
 - chore(deps): upgrade dependencies to latest (30 packages) - 2026/11/30 (c7fac1d)
 
@@ -127,7 +130,7 @@
 - Merge pull request #24 from michaelmurfy/cursor/whitelist-mobile-search-e050 (bf3b177)
 - Fix Whitelist page overflow and native text-selection on mobile cards (76fc5fa)
 ]]></Changes>
-  <Date>2026-11-30</Date>
+  <Date>2026-12-10</Date>
   <License>MIT</License>
   <Config Name="Web UI" Target="7585" Default="7585" Mode="tcp" Description="Container port for the Cleanarr web UI." Type="Port" Display="always" Required="true" Mask="false">7585</Config>
   <Config Name="Appdata" Target="/data" Default="/mnt/user/appdata/cleanarr" Mode="rw" Description="Database, poster cache, and the generated session secret." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/cleanarr</Config>
