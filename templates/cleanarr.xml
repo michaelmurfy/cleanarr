@@ -17,6 +17,9 @@
   <ExtraSearchTerms>radarr sonarr seerr overseerr jellyseerr tautulli jellyfin plex emby tracearr jellystat disk cleanup unwatched</ExtraSearchTerms>
   <Requires>A Radarr or Sonarr library, plus Tautulli, Tracearr, or Jellystat for watch history. Seerr is optional.</Requires>
   <Changes><![CDATA[
+## 2026.1210.1
+- test(frontend): add Vitest suite and CI job (67c1cc5)
+
 ## 2026.1210.0
 - chore(deps): upgrade dependencies to latest (28 packages) - 2026/12/10 (11fd0b8)
 
