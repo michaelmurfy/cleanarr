@@ -17,6 +17,12 @@
   <ExtraSearchTerms>radarr sonarr seerr overseerr jellyseerr tautulli jellyfin plex emby tracearr jellystat disk cleanup unwatched</ExtraSearchTerms>
   <Requires>A Radarr or Sonarr library, plus Tautulli, Tracearr, or Jellystat for watch history. Seerr is optional.</Requires>
   <Changes><![CDATA[
+## 2026.1221.2
+- Merge pull request #61 from michaelmurfy/idanoo/fix-issue-57 (5188871)
+- fix(auto-delete): never treat titles with no files as stale (29b166d)
+- Merge pull request #60 from michaelmurfy/idanoo/fix-issue-56 (da104e6)
+- fix(tracearr): match episode plays on the show title, not the air year (336de2d)
+
 ## 2026.1221.1
 - Merge pull request #58 from michaelmurfy/idanoo/fix-issue-54 (a9d4873)
 - fix(tracearr): page through all history via meta paging (007be0a)
