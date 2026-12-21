@@ -17,6 +17,11 @@
   <ExtraSearchTerms>radarr sonarr seerr overseerr jellyseerr tautulli jellyfin plex emby tracearr jellystat disk cleanup unwatched</ExtraSearchTerms>
   <Requires>A Radarr or Sonarr library, plus Tautulli, Tracearr, or Jellystat for watch history. Seerr is optional.</Requires>
   <Changes><![CDATA[
+## 2026.1221.3
+- Merge pull request #59 from michaelmurfy/idanoo/fix-issue-55 (3d43b2f)
+- Merge remote-tracking branch 'origin/main' into idanoo/fix-issue-55 (9f1fbf9)
+- fix(tracearr): match movie plays by mediaTitle (f040964)
+
 ## 2026.1221.2
 - Merge pull request #61 from michaelmurfy/idanoo/fix-issue-57 (5188871)
 - fix(auto-delete): never treat titles with no files as stale (29b166d)
