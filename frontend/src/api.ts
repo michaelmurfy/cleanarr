@@ -28,6 +28,7 @@ export type MediaItem = {
   sources: string[];
   whitelisted: boolean;
   whitelist_reason: string;
+  whitelist_id: number | null;
   availability?: "downloaded" | "requested" | "partial";
   links: Record<string, string>;
   rating: number | null;

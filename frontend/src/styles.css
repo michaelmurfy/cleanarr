@@ -803,6 +803,8 @@ input.tick:disabled {
   cursor: pointer;
 }
 @media (hover: hover) { .keep-btn:hover { background: #1c2e22; } }
+.unprotect-btn { border-color: var(--line, #2a3340); background: transparent; color: var(--muted, #9aa4b2); }
+@media (hover: hover) { .unprotect-btn:hover { background: #2a1614; color: #f7c4c0; border-color: #6a2e2a; } }
 .title-year { margin-left: 5px; white-space: nowrap; }
 .review-intro { margin: 0 0 14px; max-width: 72ch; font-size: 14px; }
 .col-seerr .cell-value { color: var(--text); }

@@ -149,12 +149,12 @@ def test_protected_titles_are_hidden_outside_the_protected_filter(auth_client):
         conn.execute("DELETE FROM media")
         conn.execute("DELETE FROM whitelist")
         conn.execute(
-            "INSERT INTO media (media_type, tmdb_id, title, year, play_count) "
-            "VALUES ('movie', 2157, 'Lost in Space', 1998, 0)"
+            "INSERT INTO media (media_type, tmdb_id, title, year, play_count, added_at) "
+            "VALUES ('movie', 2157, 'Lost in Space', 1998, 0, 1000000000)"
         )
         conn.execute(
-            "INSERT INTO media (media_type, tmdb_id, title, year, play_count) "
-            "VALUES ('movie', 423, 'Jobs', 2013, 0)"
+            "INSERT INTO media (media_type, tmdb_id, title, year, play_count, added_at) "
+            "VALUES ('movie', 423, 'Jobs', 2013, 0, 1000000000)"
         )
         conn.execute(
             "INSERT INTO whitelist (match_type, media_type, tmdb_id, pattern, note, created_at) "
@@ -166,12 +166,22 @@ def test_protected_titles_are_hidden_outside_the_protected_filter(auth_client):
         assert [i["title"] for i in default["items"]] == ["Jobs"]
         assert default["stats"]["count"] == 1
         assert default["stats"]["whitelisted"] == 1
+        # Both are unplayed, but only the unprotected one can be cleaned up.
+        assert default["stats"]["never_watched"] == 1
+        assert default["stats"]["stale"] == 1
 
         searched = auth_client.get("/api/library", params={"q": "Lost in Space"}).json()
         assert searched["items"] == []
 
         protected = auth_client.get("/api/library", params={"watched": "protected"}).json()
         assert [i["title"] for i in protected["items"]] == ["Lost in Space"]
+        rule_id = protected["items"][0]["whitelist_id"]
+        assert rule_id
+
+        assert auth_client.delete(f"/api/whitelist/{rule_id}").json()["ok"] is True
+        restored = auth_client.get("/api/library").json()
+        assert sorted(i["title"] for i in restored["items"]) == ["Jobs", "Lost in Space"]
+        assert all(i["whitelist_id"] is None for i in restored["items"])
     finally:
         with connect() as conn:
             conn.execute("DELETE FROM media")

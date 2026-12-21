@@ -706,6 +706,8 @@ def library(
             **row,
             "whitelisted": bool(protected),
             "whitelist_reason": protect_reason(protected) if protected else "",
+            # First matching rule; removing it unprotects every title that rule covers.
+            "whitelist_id": protected["id"] if protected else None,
         }
         if q:
             watchers = json.loads(row["watchers_json"] or "[]")
@@ -723,10 +725,12 @@ def library(
     def on_disk(item):
         return (item.get("availability") or "downloaded") != "requested"
 
-    never_watched = sum(1 for item in pool if on_disk(item) and not item["play_count"])
-    stale_count = sum(1 for item in pool if is_stale_unwatched(item, cutoff))
-    protected_count = sum(1 for item in pool if item["whitelisted"])
-    requested_count = sum(1 for item in pool if (item.get("availability") or "downloaded") == "requested")
+    # Cards count what their filter lists, and those lists never include protected titles.
+    candidates = [item for item in pool if not item["whitelisted"]]
+    never_watched = sum(1 for item in candidates if on_disk(item) and not item["play_count"])
+    stale_count = sum(1 for item in candidates if is_stale_unwatched(item, cutoff))
+    protected_count = len(pool) - len(candidates)
+    requested_count = sum(1 for item in candidates if (item.get("availability") or "downloaded") == "requested")
     items = []
     for item in pool:
         if watched == "protected":

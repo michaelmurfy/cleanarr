@@ -75,3 +75,38 @@ describe("App auth screens", () => {
     expect(window.location.search).toBe("");
   });
 });
+
+describe("Library protection", () => {
+  const protectedItem = {
+    id: 1, media_type: "movie", tmdb_id: 105, tvdb_id: 0, title: "Back to the Future", year: 1985, art_url: "",
+    size_bytes: 0, radarr_id: 1, radarr_4k_id: null, sonarr_id: null, requested_by: "", requested_at: "",
+    last_watched_at: null, play_count: 0, watcher_count: 0, watchers: [], sources: [], whitelisted: true,
+    whitelist_reason: "contains “Back to the Future”", whitelist_id: 7, links: {}, rating: null, rating_votes: 0, rating_source: "",
+  };
+
+  it("removes the protecting rule after confirming", async () => {
+    let removed = false;
+    const library = () => json({
+      items: removed ? [{ ...protectedItem, whitelisted: false, whitelist_id: null, whitelist_reason: "" }] : [protectedItem],
+      stats: { count: 1, pages: 1 }, total: 1, page: 1, page_size: 50, sync: { status: "idle", message: "" },
+    });
+    const fetchMock = mockFetch({
+      "GET /api/auth/status": () => json(status()),
+      "GET /api/auth/me": () => json({ username: "admin", method: "password", using_default_password: false }),
+      "GET /api/library": library,
+      "GET /api/sync": () => json({ status: "idle", message: "" }),
+      "DELETE /api/whitelist/7": () => { removed = true; return json({ ok: true }); },
+    });
+    const confirm = vi.fn((_message: string) => true);
+    vi.stubGlobal("confirm", confirm);
+    const user = userEvent.setup();
+    render(<App />);
+
+    const [button] = await screen.findAllByRole("button", { name: "Unprotect" });
+    await user.click(button);
+
+    expect(confirm.mock.calls[0][0]).toContain("contains “Back to the Future”");
+    expect(fetchMock.mock.calls.some(([, init]) => init?.method === "DELETE")).toBe(true);
+    expect((await screen.findAllByRole("button", { name: "Whitelist" })).length).toBeGreaterThan(0);
+  });
+});

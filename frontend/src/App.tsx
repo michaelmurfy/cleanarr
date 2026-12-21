@@ -1171,6 +1171,19 @@ function Library({
     }
   }
 
+  async function unprotect(item: MediaItem) {
+    if (!item.whitelist_id) return;
+    // A title rule can cover a whole franchise, so name the rule being removed.
+    if (!window.confirm(`Remove the whitelist rule protecting “${item.title}”?\n\nRule: ${item.whitelist_reason}\n\nEvery title this rule covers becomes deletable again.`)) return;
+    setError("");
+    try {
+      await api.removeWhitelist(item.whitelist_id);
+      await load(filters);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not remove whitelist rule");
+    }
+  }
+
   const pages = stats.pages || 1;
 
   return (
@@ -1286,7 +1299,10 @@ function Library({
                         <span className={`type-chip ${item.media_type}`}>{item.media_type === "movie" ? "Movie" : "TV"}</span>
                         {availabilityLabel(item.availability) ? <span className={`chip ${item.availability === "requested" ? "pending" : "partial"}`}>{availabilityLabel(item.availability)}</span> : null}
                         {item.whitelisted
-                          ? <span className="chip ok" title={item.whitelist_reason}>Release Whitelisted</span>
+                          ? <>
+                              <span className="chip ok" title={item.whitelist_reason}>Release Whitelisted</span>
+                              <button type="button" className="keep-btn unprotect-btn desktop-only" onClick={() => unprotect(item)}>Unprotect</button>
+                            </>
                           : <button type="button" className="keep-btn desktop-only" onClick={() => keep(item)}>Whitelist</button>}
                       </div>
                       <div className="card-stats" aria-hidden="true">
@@ -1321,11 +1337,11 @@ function Library({
                 <td className="col-links" data-label="Links">
                   <div className="row-actions">
                     <ServiceLinks links={item.links} />
-                    {item.whitelisted ? null : (
-                      <div className="mobile-only card-actions">
-                        <button type="button" className="keep-btn" onClick={() => keep(item)}>Whitelist</button>
-                      </div>
-                    )}
+                    <div className="mobile-only card-actions">
+                      {item.whitelisted
+                        ? <button type="button" className="keep-btn unprotect-btn" onClick={() => unprotect(item)}>Unprotect</button>
+                        : <button type="button" className="keep-btn" onClick={() => keep(item)}>Whitelist</button>}
+                    </div>
                   </div>
                 </td>
               </tr>
