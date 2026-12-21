@@ -17,6 +17,10 @@
   <ExtraSearchTerms>radarr sonarr seerr overseerr jellyseerr tautulli jellyfin plex emby tracearr jellystat disk cleanup unwatched</ExtraSearchTerms>
   <Requires>A Radarr or Sonarr library, plus Tautulli, Tracearr, or Jellystat for watch history. Seerr is optional.</Requires>
   <Changes><![CDATA[
+## 2026.1221.4
+- fix(sync): Jellystat truncation, Seerr blocklist errors and play dedup; backend coverage 60% -> 90% (fd693ae)
+- fix(sync): Tracearr history no longer fails every sync (86eb7f0)
+
 ## 2026.1221.3
 - Merge pull request #59 from michaelmurfy/idanoo/fix-issue-55 (3d43b2f)
 - Merge remote-tracking branch 'origin/main' into idanoo/fix-issue-55 (9f1fbf9)
