@@ -17,6 +17,11 @@
   <ExtraSearchTerms>radarr sonarr seerr overseerr jellyseerr tautulli jellyfin plex emby tracearr jellystat disk cleanup unwatched</ExtraSearchTerms>
   <Requires>A Radarr or Sonarr library, plus Tautulli, Tracearr, or Jellystat for watch history. Seerr is optional.</Requires>
   <Changes><![CDATA[
+## 2026.1221.1
+- Merge pull request #58 from michaelmurfy/idanoo/fix-issue-54 (a9d4873)
+- fix(tracearr): page through all history via meta paging (007be0a)
+- chore(backend): bump fastapi, uvicorn, python-multipart; drop unused imports (89bbce7)
+
 ## 2026.1221.0
 - fix(library): leave protected titles out of the cards, add Unprotect (c9b389b)
 - chore(deps): upgrade dependencies to latest (58 packages) - 2026/12/21 (590594e)
