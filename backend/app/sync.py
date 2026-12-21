@@ -27,6 +27,7 @@ from .services.seerr import (
 )
 from .services.tautulli import as_int, parse_ids, pick_live_rating_key
 
+PLAY_DEDUP_WINDOW = 2 * 3600  # seconds; one play reported by several history sources lands inside this
 SEERR_TITLE_LOOKUPS = 200  # cap the per-sync TMDB lookups used to name Seerr-only rows
 
 UNKNOWN_LABELS = {"unknown", "unknown title", "unknown request", "n/a", "none", "null"}
@@ -219,6 +220,31 @@ def _usable_title(title: Any, tmdb_id: int = 0) -> str | None:
     if label:
         return label
     return f"TMDB {int(tmdb_id)}" if tmdb_id else None
+
+
+def _dedupe_plays(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """One title's plays, keeping one per person per PLAY_DEDUP_WINDOW (sliding, not fixed blocks).
+
+    Untimed plays collapse to one per person.
+    """
+    kept_at: dict[str, int] = {}
+    untimed: set[str] = set()
+    unique: list[dict[str, Any]] = []
+    for event in sorted(events, key=lambda e: e.get("watched_at") or 0):
+        user = re.sub(r"\s+", " ", (event.get("user") or "Unknown").strip())
+        name = user.lower()
+        ts = event.get("watched_at") or 0
+        if not ts:
+            if name in untimed:
+                continue
+            untimed.add(name)
+        else:
+            last = kept_at.get(name)
+            if last is not None and ts - last < PLAY_DEDUP_WINDOW:
+                continue
+            kept_at[name] = ts
+        unique.append({**event, "user": user})
+    return unique
 
 
 def _progress(message: str, *, step: str, current: int = 0, total: int = 0) -> None:
@@ -1103,18 +1129,7 @@ def _run_sync(auto_delete: bool = False) -> None:
         _progress("Deduping watch history…", step="save")
         records = []
         for key, item in catalog.items():
-            events = plays.get(key) or []
-            seen: set[tuple[str, int]] = set()
-            unique_events: list[dict[str, Any]] = []
-            for event in events:
-                user = re.sub(r"\s+", " ", (event.get("user") or "Unknown").strip())
-                ts = event.get("watched_at") or 0
-                bucket = (ts or 0) // 7200
-                stamp = (user.lower(), bucket)
-                if stamp in seen:
-                    continue
-                seen.add(stamp)
-                unique_events.append({**event, "user": user})
+            unique_events = _dedupe_plays(plays.get(key) or [])
             watchers: dict[str, dict[str, Any]] = {}
             sources = set()
             last_watched = None

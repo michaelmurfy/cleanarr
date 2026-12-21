@@ -177,16 +177,14 @@ class Seerr:
         return self._paged("/api/v1/user")
 
     def blocklist(self) -> list[dict[str, Any]]:
-        last_error: Exception | None = None
+        """Read the blocklist; only a missing route falls through, so a real error reaches the sync log."""
         for path in ("/api/v1/blocklist", "/api/v1/blacklist"):
             try:
                 return self._paged(path)
             except Exception as exc:
-                last_error = exc
                 if getattr(exc, "status", None) in {404, 405}:
                     continue
-        if last_error and getattr(last_error, "status", None) not in {404, 405}:
-            raise last_error
+                raise
         return []
 
     def delete_media(self, media_id: int) -> None:

@@ -184,37 +184,24 @@ class Jellystat:
         return []
 
     def _paged(self, path: str, on_progress=None, size: int = 200) -> list[dict[str, Any]]:
-        rows: list[dict[str, Any]] = []
-        page = 1
-        for _ in range(500):
-            data = self._get(path, params={"page": page, "size": size})
-            chunk, pages = _page_chunk(data)
-            rows.extend(chunk)
-            if on_progress:
-                on_progress(len(rows))
-            if not chunk or page >= pages or len(chunk) < size:
-                break
-            page += 1
-            if len(rows) >= HISTORY_ROW_CAP:
-                self.history_truncated = True
-                break
-        return rows
+        return self._collect(lambda page: self._get(path, params={"page": page, "size": size}), size, on_progress)
 
     def _paged_post(self, path: str, on_progress=None, size: int = 200) -> list[dict[str, Any]]:
+        return self._collect(lambda page: self._post(path, {"page": page, "size": size}), size, on_progress)
+
+    def _collect(self, fetch, size: int, on_progress=None) -> list[dict[str, Any]]:
+        """Fetch pages until a short/last page; stopping any earlier marks history truncated."""
         rows: list[dict[str, Any]] = []
-        page = 1
-        for _ in range(500):
-            data = self._post(path, {"page": page, "size": size})
-            chunk, pages = _page_chunk(data)
+        for page in range(1, -(-HISTORY_ROW_CAP // size) + 1):
+            chunk, pages = _page_chunk(fetch(page))
             rows.extend(chunk)
             if on_progress:
                 on_progress(len(rows))
             if not chunk or page >= pages or len(chunk) < size:
-                break
-            page += 1
+                return rows
             if len(rows) >= HISTORY_ROW_CAP:
-                self.history_truncated = True
                 break
+        self.history_truncated = True
         return rows
 
 
