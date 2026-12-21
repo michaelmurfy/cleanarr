@@ -149,12 +149,12 @@ def test_protected_titles_are_hidden_outside_the_protected_filter(auth_client):
         conn.execute("DELETE FROM media")
         conn.execute("DELETE FROM whitelist")
         conn.execute(
-            "INSERT INTO media (media_type, tmdb_id, title, year, play_count, added_at) "
-            "VALUES ('movie', 2157, 'Lost in Space', 1998, 0, 1000000000)"
+            "INSERT INTO media (media_type, tmdb_id, title, year, play_count, added_at, size_bytes) "
+            "VALUES ('movie', 2157, 'Lost in Space', 1998, 0, 1000000000, 1000)"
         )
         conn.execute(
-            "INSERT INTO media (media_type, tmdb_id, title, year, play_count, added_at) "
-            "VALUES ('movie', 423, 'Jobs', 2013, 0, 1000000000)"
+            "INSERT INTO media (media_type, tmdb_id, title, year, play_count, added_at, size_bytes) "
+            "VALUES ('movie', 423, 'Jobs', 2013, 0, 1000000000, 1000)"
         )
         conn.execute(
             "INSERT INTO whitelist (match_type, media_type, tmdb_id, pattern, note, created_at) "

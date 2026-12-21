@@ -329,7 +329,8 @@ def _run_sync(auto_delete: bool = False) -> None:
                 "rating_source": "",
                 "tautulli_rating_key": "",
                 "jellystat_item_id": "",
-                "availability": "downloaded",
+                # Lowest rank, so the first instance's real state wins; a higher default hid no-file titles.
+                "availability": "requested",
                 "added_at": None,
             }
             # Same TMDB title can live in both Radarr and Radarr 4K, so keep both ids and sum disk.
