@@ -103,9 +103,12 @@ def is_stale_unwatched(item: dict, cutoff: int) -> bool:
     Shared by the library's Stale / unwatched filter and automatic delete so the
     list you review is exactly the set a scheduled run would remove. A title played
     at an unknown time never qualifies, and neither does one with no added date,
-    so missing data always fails closed.
+    so missing data always fails closed. Nothing on disk (wanted, unreleased) never
+    qualifies either: deleting it would only drop it from the *arr wanted list.
     """
     if (item.get("availability") or "downloaded") == "requested":
+        return False
+    if not item.get("size_bytes"):
         return False
     added = item.get("added_at")
     if not added or int(added) > cutoff:

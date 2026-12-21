@@ -25,14 +25,16 @@ def library():
     reset()
 
 
-def add_title(title, *, plays=0, last_watched=None, added_days_ago=400, availability="downloaded", radarr_id=1):
+def add_title(
+    title, *, plays=0, last_watched=None, added_days_ago=400, availability="downloaded", radarr_id=1, size_bytes=1000000000
+):
     now = int(time.time())
     with connect() as conn:
         conn.execute(
             """
             INSERT INTO media (media_type, tmdb_id, title, play_count, last_watched_at,
                                added_at, availability, radarr_id, size_bytes)
-            VALUES ('movie', ?, ?, ?, ?, ?, ?, ?, 1000000000)
+            VALUES ('movie', ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 abs(hash(title)) % 100000,
@@ -42,6 +44,7 @@ def add_title(title, *, plays=0, last_watched=None, added_days_ago=400, availabi
                 None if added_days_ago is None else int(time.time()) - added_days_ago * DAY,
                 availability,
                 radarr_id,
+                size_bytes,
             ),
         )
     return now
@@ -65,6 +68,46 @@ def test_a_play_with_no_timestamp_is_never_a_candidate(library):
     # play_count without a date means we cannot tell how cold it is, so leave it.
     add_title("Played At Some Point", plays=2, last_watched=None, added_days_ago=900)
     assert sync.auto_delete_candidates(365, 50) == []
+
+
+def test_titles_with_nothing_on_disk_are_never_candidates(library):
+    # A wanted or unreleased title has no file; deleting it only drops it from the wanted list.
+    add_title("Unreleased Sequel", size_bytes=0, added_days_ago=900)
+    assert sync.auto_delete_candidates(365, 50) == []
+
+
+def test_sync_stores_titles_without_files_as_requested(client, monkeypatch):
+    added = "2020-01-01T00:00:00Z"
+
+    class FakeRadarr:
+        def movies(self):
+            return [
+                {"id": 1, "tmdbId": 9001, "title": "Unreleased Sequel", "hasFile": False, "sizeOnDisk": 0, "added": added},
+                {"id": 2, "tmdbId": 9002, "title": "On Disk", "hasFile": True, "sizeOnDisk": 5000, "added": added},
+            ]
+
+    class FakeSonarr:
+        def series(self):
+            return [
+                {
+                    "id": 3,
+                    "tvdbId": 9003,
+                    "title": "Announced Show",
+                    "added": added,
+                    "statistics": {"episodeFileCount": 0, "episodeCount": 0, "sizeOnDisk": 0},
+                }
+            ]
+
+    for name in ("radarr_4k", "seerr", "tautulli", "tracearr", "jellystat"):
+        monkeypatch.setattr(sync, name, lambda: None)
+    monkeypatch.setattr(sync, "radarr", FakeRadarr)
+    monkeypatch.setattr(sync, "sonarr", FakeSonarr)
+    sync._run_sync()
+
+    with connect() as conn:
+        stored = {row["title"]: row["availability"] for row in conn.execute("SELECT title, availability FROM media")}
+    assert stored == {"Unreleased Sequel": "requested", "On Disk": "downloaded", "Announced Show": "requested"}
+    assert titles(sync.auto_delete_candidates(365, 50)) == ["On Disk"]
 
 
 def test_titles_without_an_added_date_are_never_candidates(library):
@@ -234,6 +277,7 @@ def test_library_stale_filter_matches_the_auto_delete_set(auth_client):
     add_title("Played No Timestamp", plays=1, last_watched=None, added_days_ago=800)
     add_title("No Added Date", added_days_ago=None)
     add_title("Still Requested", added_days_ago=400, availability="requested")
+    add_title("Wanted No File", added_days_ago=400, size_bytes=0)
 
     listed = auth_client.get("/api/library?watched=stale&stale_days=365&page_size=200").json()
     assert sorted(item["title"] for item in listed["items"]) == ["Old Never Watched", "Watched Long Ago"]
