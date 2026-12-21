@@ -960,6 +960,7 @@ def _run_sync(auto_delete: bool = False) -> None:
                     row.get("mediaType") or row.get("media_type") or media.get("type"),
                     "movie",
                 )
+                show_title = row.get("showTitle") or row.get("grandparentTitle") or media.get("showTitle") or ""
                 title = _tracearr_title(row, media)
                 tmdb_id = (
                     row.get("showTmdbId")

@@ -143,3 +143,30 @@ def test_movie_row_with_only_media_title_matches_the_catalog():
     index.add(("movie", 121, 0), {"title": "The Lord of the Rings: The Two Towers", "year": 2002})
     title = _tracearr_title(MOVIE_ROW, {})
     assert index.resolve("movie", titles=[title], year=MOVIE_ROW["year"]) == ("movie", 121, 0)
+
+
+def test_a_sync_with_tracearr_history_completes(monkeypatch):
+    # _run_sync once referenced a removed local (show_title), so any Tracearr row failed the sync.
+    from app import sync
+    from app.db import connect, init_db
+
+    class FakeTracearr:
+        history_truncated = False
+
+        def history(self, on_progress=None):
+            return [EPISODE_ROW, MOVIE_ROW]
+
+    init_db()
+    for name in ("tautulli", "jellystat", "seerr", "radarr", "radarr_4k", "sonarr"):
+        monkeypatch.setattr(sync, name, lambda: None)
+    monkeypatch.setattr(sync, "tracearr", lambda: FakeTracearr())
+    monkeypatch.setattr(sync, "warm_cache", lambda: None)
+    try:
+        sync._run_sync()
+        assert sync.job_status()["status"] == "idle", sync.job_status()["message"]
+    finally:
+        sync.reset_job()
+        with connect() as conn:
+            conn.execute("DELETE FROM media")
+            conn.execute("DELETE FROM people")
+            conn.execute("DELETE FROM unmatched")
