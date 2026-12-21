@@ -21,7 +21,6 @@ import jwt
 from fastapi import Request
 
 from .config import env_flag, env_value
-from .db import get_setting
 
 STATE_COOKIE = "cleanarr_oidc"
 STATE_COOKIE_PATH = "/api/auth/oidc"

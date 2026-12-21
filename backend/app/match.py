@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
+from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import Any, Iterable
+from typing import Any
 
 ARTICLES = ("the", "a", "an")
 YEAR_RE = re.compile(r"\((\d{4})\)")
