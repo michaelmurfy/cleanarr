@@ -196,6 +196,21 @@ def _alt_titles(item: dict[str, Any]) -> list[str]:
     return [title for title in titles if title]
 
 
+def _tracearr_title(row: dict[str, Any], media: dict[str, Any]) -> str:
+    """Show title for episodes; movie rows from /public/history only carry `mediaTitle`."""
+    return (
+        row.get("showTitle")
+        or row.get("grandparentTitle")
+        or media.get("showTitle")
+        or row.get("title")
+        or row.get("mediaTitle")
+        or media.get("title")
+        or row.get("name")
+        or media.get("name")
+        or ""
+    )
+
+
 def _usable_title(title: Any, tmdb_id: int = 0) -> str | None:
     label = re.sub(r"\s+", " ", str(title or "")).strip()
     lowered = label.lower()
@@ -945,20 +960,7 @@ def _run_sync(auto_delete: bool = False) -> None:
                     row.get("mediaType") or row.get("media_type") or media.get("type"),
                     "movie",
                 )
-                show_title = (
-                    row.get("showTitle")
-                    or row.get("grandparentTitle")
-                    or media.get("showTitle")
-                    or ""
-                )
-                title = show_title if media_type == "tv" and show_title else (
-                    show_title
-                    or row.get("title")
-                    or media.get("title")
-                    or row.get("name")
-                    or media.get("name")
-                    or ""
-                )
+                title = _tracearr_title(row, media)
                 tmdb_id = (
                     row.get("showTmdbId")
                     or row.get("show_tmdb_id")
