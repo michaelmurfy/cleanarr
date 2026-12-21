@@ -123,3 +123,19 @@ def test_cjk_title_normalizes_and_matches():
     index = CatalogIndex()
     index.add(("movie", 346, 0), {"title": "七人の侍", "year": 1954})
     assert index.resolve("movie", titles=["七人の侍"], year=1954) == ("movie", 346, 0)
+
+
+def test_tracearr_episode_year_does_not_block_later_seasons():
+    from app.sync import _tracearr_match_year
+
+    index = CatalogIndex()
+    index.add(("tv", 1396, 81189), {"title": "Breaking Bad", "year": 2008})
+    episode = {"mediaType": "episode", "showTitle": "Breaking Bad", "title": "Felina", "year": 2013}
+    # The episode's air year alone falls outside the ±1 window.
+    assert index.resolve("tv", titles=["Breaking Bad"], year=2013) is None
+    year = _tracearr_match_year(episode, {}, "Breaking Bad")
+    assert year is None
+    assert index.resolve("tv", titles=["Breaking Bad"], year=year) == ("tv", 1396, 81189)
+    # Movies and episode rows with no show title keep their year.
+    assert _tracearr_match_year({"mediaType": "movie", "year": 1999}, {}, "") == 1999
+    assert _tracearr_match_year({"mediaType": "episode", "year": 2013}, {}, "") == 2013

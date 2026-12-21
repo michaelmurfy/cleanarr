@@ -173,6 +173,15 @@ def _media_type(raw: str | None, fallback: str = "movie") -> str:
     return fallback
 
 
+def _tracearr_match_year(row: dict[str, Any], media: dict[str, Any], show_title: str) -> Any:
+    # An episode row's year is that episode's air year, not the show's, so it
+    # would only match seasons within ±1 of the premiere. Match on the show title.
+    raw = str(row.get("mediaType") or row.get("media_type") or media.get("type") or "").lower()
+    if show_title and raw in {"episode", "season"}:
+        return None
+    return row.get("year") or media.get("year") or row.get("productionYear")
+
+
 def _alt_titles(item: dict[str, Any]) -> list[str]:
     titles = [
         item.get("originalTitle") or item.get("original_title") or "",
@@ -978,7 +987,7 @@ def _run_sync(auto_delete: bool = False) -> None:
                         row.get("sortTitle") or "",
                         media.get("name") or "",
                     ],
-                    year,
+                    _tracearr_match_year(row, media, show_title),
                 )
                 identity = directory.resolve(row)
                 if key:
