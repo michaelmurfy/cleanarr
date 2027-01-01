@@ -17,6 +17,10 @@
   <ExtraSearchTerms>radarr sonarr seerr overseerr jellyseerr tautulli jellyfin plex emby tracearr jellystat disk cleanup unwatched</ExtraSearchTerms>
   <Requires>A Radarr or Sonarr library, plus Tautulli, Tracearr, or Jellystat for watch history. Seerr is optional.</Requires>
   <Changes><![CDATA[
+## 2027.0101.4
+- Merge pull request #66 from michaelmurfy/polish-design-search-security (64b6915)
+- feat: redesign the UI, improve search and fix security review findings (6fa2849)
+
 ## 2027.0101.3
 - Merge pull request #65 from michaelmurfy/dependabot/npm_and_yarn/frontend/vitejs/plugin-react-6.4.0 (5b7cdcf)
 - Bump @vitejs/plugin-react from 6.3.1 to 6.4.0 in /frontend (ecf0e5a)
