@@ -115,9 +115,11 @@ jobs:
           # Community Apps shows this field in the UI; keep it bounded.
           if len(combined) > 8000:
               combined = combined[:8000].rsplit("\n", 1)[0]
+          # Commit subjects are untrusted: none may close the CDATA block or look like a tag.
+          combined = combined.replace("]]>", "]] >").replace("<", "\u2039")
 
           replacement = "<Changes><![CDATA[\n" + combined.rstrip() + "\n]]></Changes>"
-          text, n_changes = re.subn(r"<Changes>.*?</Changes>", replacement, text, count=1, flags=re.S)
+          text, n_changes = re.subn(r"<Changes>.*?</Changes>", lambda _: replacement, text, count=1, flags=re.S)
           if n_changes != 1:
               raise SystemExit("Could not find <Changes> in templates/cleanarr.xml")
           text, n_date = re.subn(r"<Date>.*?</Date>", f"<Date>{day}</Date>", text, count=1)

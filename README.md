@@ -11,7 +11,7 @@ Cleanarr does not include analytics or telemetry. It does not phone home, and it
 Built in:
 
 - Sessions are signed, `HttpOnly`, and expire after 14 days. The signing key comes from your stored credentials, so changing the password or username signs every other session out. Signing out invalidates every session.
-- Sign-ins lock out for five minutes after eight failures, counted per client IP. Behind a reverse proxy, set `FORWARDED_ALLOW_IPS` so uvicorn sees the real client.
+- Sign-ins lock out for five minutes after eight failures, counted per client IP. Behind a reverse proxy, set `FORWARDED_ALLOW_IPS` to the proxy's IP address so uvicorn sees the real client. Do not use `*`, which lets anyone forge their address and dodge the lockout.
 - Responses carry a content security policy and the usual hardening headers. API replies are `no-store`, and cross-site writes are rejected.
 - API keys are stripped from log entries and connection-test messages, so an upstream error that quotes a URL cannot leak one.
 - The session cookie sets `Secure` by itself over HTTPS. `CLEANARR_SECURE_COOKIE=1` forces it.
@@ -44,14 +44,14 @@ The template maps port `7585` and stores the database in `/mnt/user/appdata/clea
 
 ### 2. Connect your services
 
-Open **Settings** and enter URLs and API keys for the apps you use: Radarr (optional second instance for 4K), Sonarr, Seerr, and at least one watch-history source (Tautulli, Tracearr, Jellystat). Leave unused services blank, **Test** each row, then **Sync now**.
+Open **Settings** and enter URLs and API keys for the apps you use: Radarr (optional second instance for 4K), Sonarr, Seerr, and at least one watch-history source (Tautulli, Tracearr, Jellystat). Leave unused services blank, **Test** each row, then **Sync now**. Enter the address each app finally answers on: a redirect to another host is treated as an error, so API keys are never sent along and an empty answer is never mistaken for real data.
 
 ### Single sign-on (Pocket ID)
 
 Cleanarr can sign you in through [Pocket ID](https://pocket-id.org) or any other OpenID Connect provider.
 
 1. In Pocket ID, add an OIDC client. Set its callback URL to `https://<your-cleanarr>/api/auth/oidc/callback` (Settings > Single sign-on shows the exact value). Restrict it to a user group if only some people should get in.
-2. In Cleanarr, open **Settings > Single sign-on** and enter the issuer URL (your Pocket ID address, e.g. `https://id.example.com`), the client ID and the client secret. Save.
+2. In Cleanarr, open **Settings > Single sign-on** and enter the issuer URL (your Pocket ID address, e.g. `https://id.example.com`), the client ID and the client secret. Enter your current password under **Account** (needed whenever the issuer, client or allow lists change), then save.
 3. The sign-in page now has a **Sign in with Pocket ID** button.
 
 The issuer, client ID and client secret can also come from `OIDC_ISSUER`, `OIDC_CLIENT_ID` and `OIDC_CLIENT_SECRET` in `.env`.
@@ -110,7 +110,9 @@ deletes titles Radarr/Sonarr added more than the cutoff ago (default 1 year) tha
 nobody has watched since, files included, capped at 10 per run. Whitelisted titles
 are skipped, nothing is banned in Seerr, and a manual "Sync now" never deletes.
 
-A title played at an unknown time never qualifies, so missing data fails closed.
+A title with any play at an unknown time never qualifies, so missing data fails closed.
+The whitelist is checked again before each title, and the sync shows as running until
+the deletes finish.
 
 Age comes from the Radarr/Sonarr `added` date, stored on the next sync. Titles
 without one are never auto-deleted, so an upgraded install deletes nothing until it
@@ -121,7 +123,8 @@ delete off it shows exactly the set a run would remove. Set the same cutoff to
 preview it.
 
 A run is skipped entirely if the watch history cannot be trusted: no history source
-configured, one that failed during the sync, or all of them reporting zero plays.
+configured, one that failed during the sync (including a Jellystat library that would
+not load), or all of them reporting zero plays.
 That stops a Jellystat/Tautulli outage from making the whole library look unwatched.
 
 ## Updates
@@ -132,7 +135,7 @@ Upgrade with `make update`, or `docker compose pull && docker compose up -d`.
 
 - Skips whitelist matches (title substring or TMDB id)
 - Deletes the movie/series in Radarr or Sonarr with files on disk
-- Removes the Seerr media record
+- Removes the Seerr media record, unless the link is a title guess you have not confirmed under Unmatched > Check matches. Then Seerr is left alone, and nothing is banned there
 - **Ban in Seerr + delete** also blacklists it in Seerr
 
 ## Local development

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hmac
 import json
 import time
 from contextlib import asynccontextmanager
@@ -36,9 +35,10 @@ from . import oidc
 from .backup import MAX_RESTORE_BYTES, apply_backup, build_backup
 from .config import APP_SETTING_KEYS, OIDC_KEYS, env_file_present, is_secret_key, hide_env_settings, locked_setting_keys
 from .db import all_settings, clear_library, connect, init_db, set_setting
-from .security import SecurityMiddleware, client_key, login_throttle, redact
+from .security import LoginThrottle, SecurityMiddleware, client_key, login_throttle, redact, same
 from .services.clients import KEYS, cfg, prune_env_overridden_settings, public_url, jellystat, radarr, radarr_4k, seerr, sonarr, tautulli, tracearr
 from .logs import add_log, list_logs
+from .match import matches_search
 from .sync import job_status, reset_job, restore_job, start_scheduler, start_sync
 from .version import current_version
 
@@ -125,14 +125,19 @@ def auth_status():
     }
 
 
-def _sso_failed(code: str, message: str, request: Request) -> RedirectResponse:
-    add_log(
-        f"Single sign-on failed: {message}",
-        level="warn",
-        category="audit",
-        action="sso_failed",
-        detail={"client": request.client.host if request.client else "unknown", "reason": code},
-    )
+# The single sign-on routes are anonymous, so cap what they can write to the audit log.
+sso_log_throttle = LoginThrottle()
+
+
+def _sso_failed(code: str, message: str, request: Request, log: bool = True) -> RedirectResponse:
+    if log and not sso_log_throttle.attempt(client_key(request)):
+        add_log(
+            f"Single sign-on failed: {message[:300]}",
+            level="warn",
+            category="audit",
+            action="sso_failed",
+            detail={"client": request.client.host if request.client else "unknown", "reason": code},
+        )
     response = RedirectResponse(f"/?sso_error={quote(code)}", status_code=303)
     response.delete_cookie(oidc.STATE_COOKIE, path=oidc.STATE_COOKIE_PATH)
     return response
@@ -165,12 +170,15 @@ def sso_callback(request: Request):
     if not oidc.enabled():
         return RedirectResponse("/?sso_error=disabled", status_code=303)
     params = {key: request.query_params.get(key) or "" for key in ("code", "state", "error")}
+    cookie = request.cookies.get(oidc.STATE_COOKIE)
+    # Anyone can send any ?error= here, so only a sign-in this server started is logged.
+    started = oidc.unpack_state(cookie) is not None
     try:
-        username = oidc.complete(request, params, request.cookies.get(oidc.STATE_COOKIE))
+        username = oidc.complete(request, params, cookie)
     except oidc.OIDCError as exc:
-        return _sso_failed(exc.code, str(exc), request)
+        return _sso_failed(exc.code, str(exc), request, log=started)
     except Exception as exc:
-        return _sso_failed("provider", str(exc), request)
+        return _sso_failed("provider", str(exc), request, log=started)
     add_log(f"Signed in with single sign-on as '{username}'", category="audit", action="sso_login", actor=username)
     response = RedirectResponse("/", status_code=303)
     response.delete_cookie(oidc.STATE_COOKIE, path=oidc.STATE_COOKIE_PATH)
@@ -185,6 +193,18 @@ def setup(payload: LoginIn, request: Request):
     return login_response(get_setting("auth_username"), request)
 
 
+def _count_password_attempt(request: Request) -> str:
+    """Throttle a password check before it runs. Returns the key to clear on success."""
+    key = client_key(request)
+    if wait := login_throttle.attempt(key):
+        raise HTTPException(
+            status_code=429,
+            detail=f"Too many failed sign-ins. Try again in {wait} seconds.",
+            headers={"Retry-After": str(wait)},
+        )
+    return key
+
+
 @app.post("/api/auth/login")
 def login(payload: LoginIn, request: Request):
     if needs_setup():
@@ -192,20 +212,13 @@ def login(payload: LoginIn, request: Request):
     if not oidc.password_login_enabled():
         raise HTTPException(status_code=403, detail="Password sign-in is turned off. Use single sign-on.")
     username_in, password_in = payload.capped()
-    throttle_key = client_key(request)
-    wait = login_throttle.retry_after(throttle_key)
-    if wait:
-        raise HTTPException(
-            status_code=429,
-            detail=f"Too many failed sign-ins. Try again in {wait} seconds.",
-            headers={"Retry-After": str(wait)},
-        )
+    throttle_key = _count_password_attempt(request)
     username = get_setting("auth_username")
     # Both checks always run so a wrong username is not faster than a wrong password.
-    name_ok = hmac.compare_digest(username_in, username or "")
+    name_ok = same(username_in, username or "")
     password_ok = verify_password(password_in)
     if not (name_ok and password_ok):
-        locked = login_throttle.record_failure(throttle_key)
+        locked = login_throttle.retry_after(throttle_key)
         add_log(
             f"Failed sign-in for '{username_in}'" + (", temporarily locked out" if locked else ""),
             level="warn",
@@ -223,7 +236,9 @@ def login(payload: LoginIn, request: Request):
 def logout(request: Request):
     from fastapi.responses import JSONResponse
 
-    bump_session_epoch()
+    # Anyone can call this, so only a signed-in caller may end every session.
+    if session_info(request.cookies.get(COOKIE)):
+        bump_session_epoch()
     response = JSONResponse({"ok": True})
     clear_session_cookie(response, request)
     return response
@@ -253,7 +268,7 @@ def get_settings(request: Request):
         values[f"{key}_set"] = configured
         values[f"{key}_locked"] = hide_settings or key in locked
         values[f"{key}_hidden"] = hide_settings
-        if is_secret_key(key):
+        if hide_settings or is_secret_key(key):
             values[key] = ""
         elif values[f"{key}_locked"]:
             values[key] = cfg(key)
@@ -316,24 +331,35 @@ def _normalize_app_setting(key: str, value: str) -> str:
     return cleaned
 
 
+# Settings that decide who single sign-on lets in; the button label is only cosmetic.
+SSO_TRUST_KEYS = tuple(key for key in OIDC_KEYS if key != "oidc_button_label")
+
+
+def _require_current_password(supplied: str | None, request: Request) -> None:
+    if supplied:
+        key = _count_password_attempt(request)
+        if verify_password(supplied):
+            login_throttle.record_success(key)
+            return
+    raise HTTPException(status_code=400, detail="Current password is required to change login or single sign-on settings")
+
+
 @app.put("/api/settings")
 def put_settings(payload: SettingsIn, request: Request):
     user = current_user(request)
     locked = locked_setting_keys()
     hide_settings = hide_env_settings()
+    updates: dict[str, str] = {}
     for key, value in payload.values.items():
         if key in APP_SETTING_KEYS:
-            set_setting(key, _normalize_app_setting(key, value))
+            updates[key] = _normalize_app_setting(key, value)
             continue
         if hide_settings or (key not in KEYS and key not in OIDC_KEYS) or key in locked:
             continue
-        if is_secret_key(key):
-            cleaned = value.strip()
-            if not cleaned or set(cleaned) <= {"•", "*"}:
-                continue
-            set_setting(key, cleaned)
+        cleaned = value.strip()
+        if is_secret_key(key) and (not cleaned or set(cleaned) <= {"•", "*"}):
             continue
-        set_setting(key, value.strip())
+        updates[key] = cleaned
     new_username = (payload.username or "").strip()
     new_password = payload.password or ""
     username_changing = bool(new_username) and new_username != (get_setting("auth_username") or "")
@@ -343,10 +369,18 @@ def put_settings(payload: SettingsIn, request: Request):
         and "auth_username" not in locked
         and (username_changing or password_changing)
     )
+    sso_changing = any(key in updates and updates[key] != get_setting(key).strip() for key in SSO_TRUST_KEYS)
+    # Checked before anything is written. A stolen session must not be able to take the
+    # account over, or point single sign-on at another issuer and outlive a password change.
+    if changing_login or (sso_changing and get_setting("auth_password_hash")):
+        _require_current_password(payload.current_password, request)
+    elif sso_changing:
+        info = session_info(request.cookies.get(COOKIE))
+        if not info or info[1] != "oidc":
+            raise HTTPException(status_code=400, detail="Sign in with single sign-on to change it")
+    for key, value in updates.items():
+        set_setting(key, value)
     if changing_login:
-        # Require the current password so a stolen session cannot take the account over.
-        if not payload.current_password or not verify_password(payload.current_password):
-            raise HTTPException(status_code=400, detail="Current password is required to change login details")
         set_credentials(new_username if username_changing else "", new_password or None)
         prune_env_overridden_settings()
         oidc.clear_cache()
@@ -551,10 +585,10 @@ def list_users(request: Request, q: str = "", sort: str = "requests"):
     for row in rows:
         aliases = json.loads(row.get("aliases_json") or "[]")
         sources = json.loads(row.get("sources_json") or "[]")
-        if q:
-            hay = f"{row.get('display_name')} {row.get('account_username')} {row.get('email')} {' '.join(aliases)}".lower()
-            if q.lower() not in hay:
-                continue
+        if q and not matches_search(
+            q, row.get("display_name"), row.get("account_username"), row.get("email"), *aliases
+        ):
+            continue
         links = {}
         if tautulli_base and row.get("tautulli_id"):
             links["tautulli"] = f"{tautulli_base}/user?user_id={row['tautulli_id']}"
@@ -630,7 +664,9 @@ def unmatched(
             continue
         if media_type and row.get("media_type") != media_type:
             continue
-        if q and q.lower() not in f"{row.get('title') or ''} {row.get('source') or ''} {row.get('requested_by') or ''}".lower():
+        if q and not matches_search(
+            q, row.get("title"), row.get("source"), row.get("requested_by"), year=row.get("year")
+        ):
             continue
         items.append(row)
     total = len(items)
@@ -695,6 +731,7 @@ def library(
     cutoff = int(time.time()) - stale_days * 24 * 3600
     rules = Whitelist(whitelist)
     pool = []
+    title_hits: set[int] = set()
     for row in rows:
         # Cheap column filters first; JSON is only decoded for rows that survive them.
         if media_type and row["media_type"] != media_type:
@@ -713,8 +750,20 @@ def library(
             watchers = json.loads(row["watchers_json"] or "[]")
             item["watchers"] = watchers
             status = "requested not downloaded queued" if (item.get("availability") or "") == "requested" else (item.get("availability") or "")
-            hay = f"{item['title']} {item['requested_by']} {' '.join(w['user'] for w in watchers)} {status}".lower()
-            if q.lower() not in hay:
+            names = [w["user"] for w in watchers]
+            title, year = item["title"], item["year"]
+            if matches_search(q, title, year=year):
+                title_hits.add(item["id"])
+            elif matches_search(q, title, item["requested_by"], *names, status, year=year):
+                # Say which people the words the title does not explain belong to.
+                rest = [word for word in q.split() if not matches_search(word, title, year=year)]
+
+                def hit(name: str) -> bool:
+                    return any(matches_search(word, name) for word in rest)
+
+                item["match_requester"] = item["requested_by"] if hit(item["requested_by"]) else ""
+                item["match_watchers"] = [name for name in names if hit(name)]
+            else:
                 continue
         if max_rating is not None:
             rating = item.get("rating")
@@ -788,6 +837,9 @@ def library(
     items.sort(key=sort_value, reverse=descending != reverse)
     # Stable second pass: titles with no value for the sort stay at the bottom in both directions.
     items.sort(key=missing)
+    if q:
+        # Title matches lead; the chosen sort still holds within each group.
+        items.sort(key=lambda item: item["id"] not in title_hits)
 
     total = len(items)
     start = (page - 1) * page_size
@@ -926,7 +978,8 @@ if STATIC_DIR.exists():
 @app.api_route("/{full_path:path}", methods=["GET", "HEAD"], include_in_schema=False)
 def spa(full_path: str):
     # Unknown API routes must not fall through to the HTML shell.
-    if full_path == "api" or full_path.startswith("api/"):
+    # A null byte (%00) makes path resolution raise.
+    if full_path == "api" or full_path.startswith("api/") or "\0" in full_path:
         raise HTTPException(status_code=404, detail="Not found")
     index = STATIC_DIR / "index.html"
     if not index.is_file():

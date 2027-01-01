@@ -21,6 +21,9 @@ export type MediaItem = {
   seerr_match_via?: string;
   requested_by: string;
   requested_at: string;
+  // Set while searching, on rows the title alone does not explain.
+  match_requester?: string;
+  match_watchers?: string[];
   last_watched_at: number | null;
   play_count: number;
   watcher_count: number;
@@ -149,7 +152,7 @@ export const api = {
     return request<LogsResponse>(`/api/logs?${query}`);
   },
   cleanup: (items: Partial<MediaItem>[], blacklist: boolean) =>
-    request<{ results: { title: string; ok: boolean; error?: string }[] }>("/api/cleanup", {
+    request<{ results: { title: string; ok: boolean; error?: string; ban_error?: string }[] }>("/api/cleanup", {
       method: "POST",
       body: JSON.stringify({ items, delete_files: true, blacklist }),
     }),

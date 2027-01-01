@@ -85,7 +85,8 @@ def test_cross_host_redirect_does_not_forward_token(monkeypatch):
     redirect = httpx2.Response(302, headers={"location": "https://evil.example/api/getLibraries"})
     seen = serve(monkeypatch, {("GET", "/api/getLibraries"): redirect})
 
-    assert Jellystat(URL, KEY).test() == "ok"
+    with pytest.raises(ServiceError):
+        Jellystat(URL, KEY).test()
     assert [r.url.host for r in seen] == ["jellystat.example"]
 
 
@@ -210,8 +211,10 @@ def test_library_map(monkeypatch):
         monkeypatch,
         {("GET", "/api/getLibraries"): libraries, ("POST", "/api/getLibraryItems"): library_items},
     )
-    mapping = Jellystat(URL, KEY).library_map()
+    client = Jellystat(URL, KEY)
+    mapping = client.library_map()
 
+    assert client.library_error is not None
     assert requested == ["movies", "shows", "broken"]
     assert set(mapping) == {"m1", "m2", "s1", "s2", "m3"}
     assert mapping["m1"] == {

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import time
 
 from fastapi import APIRouter, HTTPException, Request
@@ -14,6 +15,9 @@ from .services.clients import radarr, radarr_4k, seerr, sonarr
 from .services.http import ServiceError
 
 router = APIRouter()
+
+# Longest whitelist pattern or note; restore enforces the same limit.
+WHITELIST_TEXT_MAX = 500
 
 
 class WhitelistIn(BaseModel):
@@ -117,6 +121,9 @@ def is_stale_unwatched(item: dict, cutoff: int) -> bool:
         last_watched = item.get("last_watched_at")
         if not last_watched or int(last_watched) > cutoff:
             return False
+        # One undated play among dated ones could be from last night.
+        if any(watcher.get("untimed") for watcher in json.loads(item.get("watchers_json") or "[]")):
+            return False
     return True
 
 
@@ -170,6 +177,8 @@ def add_whitelist(payload: WhitelistIn, request: Request):
     pattern = payload.pattern.strip()
     if not pattern:
         raise HTTPException(400, "Pattern is required")
+    if max(len(pattern), len(payload.note.strip())) > WHITELIST_TEXT_MAX:
+        raise HTTPException(400, f"Pattern and note are limited to {WHITELIST_TEXT_MAX} characters")
     with connect() as conn:
         conn.execute(
             """
@@ -255,7 +264,15 @@ def delete_item(
         sonarr_client.delete(int(item["sonarr_id"]), delete_files, blacklist)
     ban_error = ""
     banned = False
-    if seerr_client:
+    # An unconfirmed title guess may point at another title's Seerr record, so leave Seerr alone.
+    seerr_kept = False
+    if seerr_client and item.get("seerr_match_via") in SHAKY_MATCHES:
+        with connect() as conn:
+            seerr_kept = any(row["id"] == item["id"] for row in matches_to_review(conn))
+    if seerr_kept:
+        if blacklist:
+            ban_error = "Seerr match is an unconfirmed title guess, so Seerr was not changed"
+    elif seerr_client:
         if blacklist and item.get("tmdb_id"):
             try:
                 seerr_client.blacklist(int(item["tmdb_id"]), item["media_type"], item["title"])
@@ -274,7 +291,7 @@ def delete_item(
     if blacklist and banned:
         label, action = "Banned and deleted", "ban"
     elif blacklist:
-        label, action = "Deleted (Seerr ban failed)", "delete"
+        label, action = "Deleted (not banned in Seerr)", "delete"
     else:
         label, action = "Deleted", "delete"
     add_log(
@@ -283,7 +300,13 @@ def delete_item(
         category="audit",
         action=action,
         actor=actor,
-        detail={"media_type": item["media_type"], "tmdb_id": item.get("tmdb_id"), "banned": banned, "ban_error": ban_error},
+        detail={
+            "media_type": item["media_type"],
+            "tmdb_id": item.get("tmdb_id"),
+            "banned": banned,
+            "ban_error": ban_error,
+            "seerr_record_kept": seerr_kept,
+        },
     )
     result = {"title": item["title"], "ok": True}
     if blacklist:

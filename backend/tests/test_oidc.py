@@ -226,7 +226,7 @@ def test_disable_password_login_is_ignored_without_sso(client, monkeypatch):
 
 def test_settings_never_return_the_client_secret(auth_client, monkeypatch):
     monkeypatch.delenv("OIDC_CLIENT_SECRET", raising=False)
-    saved = auth_client.put("/api/settings", json={"values": {"oidc_issuer": ISSUER, "oidc_client_secret": SECRET}})
+    saved = auth_client.put("/api/settings", json={"values": {"oidc_issuer": ISSUER, "oidc_client_secret": SECRET}, "current_password": "hunter2"})
     assert saved.status_code == 200
     body = auth_client.get("/api/settings")
     assert SECRET not in body.text
@@ -238,16 +238,19 @@ def test_settings_never_return_the_client_secret(auth_client, monkeypatch):
     from app.security import redact
 
     assert SECRET not in redact(f"token endpoint said {SECRET}")
-    auth_client.put("/api/settings", json={"values": {"oidc_issuer": ""}})
+    auth_client.put("/api/settings", json={"values": {"oidc_issuer": ""}, "current_password": "hunter2"})
 
 
 def test_sso_settings_stay_out_of_backups(auth_client, monkeypatch):
     monkeypatch.delenv("OIDC_CLIENT_SECRET", raising=False)
-    auth_client.put("/api/settings", json={"values": {"oidc_client_secret": SECRET, "oidc_client_id": CLIENT}})
+    saved = auth_client.put(
+        "/api/settings", json={"values": {"oidc_client_secret": SECRET, "oidc_client_id": CLIENT}, "current_password": "hunter2"}
+    )
+    assert saved.status_code == 200
     backup = auth_client.get("/api/settings/backup")
     assert backup.status_code == 200
     assert SECRET not in backup.text and CLIENT not in backup.text
-    auth_client.put("/api/settings", json={"values": {"oidc_client_id": ""}})
+    auth_client.put("/api/settings", json={"values": {"oidc_client_id": ""}, "current_password": "hunter2"})
 
 
 def test_hidden_settings_hide_sso(auth_client, monkeypatch):

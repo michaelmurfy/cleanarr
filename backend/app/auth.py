@@ -14,6 +14,7 @@ from fastapi.responses import JSONResponse, Response
 from . import oidc
 from .config import env_value, settings
 from .db import get_setting, set_setting
+from .security import same
 
 COOKIE = "cleanarr_session"
 # Existing installs keep their 120k hashes until the next successful login.
@@ -119,7 +120,7 @@ def verify_password(password: str) -> bool:
     if not salt or not stored:
         return False
     candidate = _hash_password(password, salt, _stored_iterations())
-    return hmac.compare_digest(candidate, stored)
+    return same(candidate, stored)
 
 
 def rehash_password_if_needed(password: str) -> None:
@@ -212,7 +213,7 @@ def session_info(token: str | None) -> tuple[str, str] | None:
     if len(parts) != 4:
         return None
     encoded, issued, nonce, sig = parts
-    if not issued.isdigit():
+    if not (issued.isascii() and issued.isdigit()):
         return None
     age = time.time() - int(issued)
     # A little slack for clock skew, then a hard expiry.
@@ -221,13 +222,13 @@ def session_info(token: str | None) -> tuple[str, str] | None:
     payload = f"{encoded}:{issued}:{nonce}".encode()
     username = unquote(encoded)
     password_sig = hmac.new(_session_key("password"), payload, hashlib.sha256).hexdigest()
-    if hmac.compare_digest(password_sig, sig):
+    if same(password_sig, sig):
         if username != get_setting("auth_username") or not oidc.password_login_enabled():
             return None
         return username, "password"
     if oidc.enabled():
         oidc_sig = hmac.new(_session_key("oidc"), payload, hashlib.sha256).hexdigest()
-        if hmac.compare_digest(oidc_sig, sig):
+        if same(oidc_sig, sig):
             return username, "oidc"
     return None
 

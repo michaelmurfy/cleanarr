@@ -173,13 +173,19 @@ def test_http_to_https_same_host_is_followed(monkeypatch):
 def test_cross_host_redirect_is_not_followed(monkeypatch):
     # Following would hand the API key to another host.
     seen, _ = use_transport(monkeypatch, lambda request: httpx2.Response(302, headers={"location": "https://evil.example/steal"}))
-    assert json_get("https://a.example/api", headers={"X-Api-Key": KEY}) is None
-    assert [r.url.host for r in seen] == ["a.example"]
+    # Reading it as an empty success would look like "never watched", or a finished DELETE.
+    for call in (lambda: json_get("https://a.example/api", headers={"X-Api-Key": KEY}),
+                 lambda: json_request("DELETE", "https://a.example/api", headers={"X-Api-Key": KEY})):
+        with pytest.raises(ServiceError) as caught:
+            call()
+        assert caught.value.status == 302
+    assert [r.url.host for r in seen] == ["a.example", "a.example"]
 
 
 def test_redirect_without_location_is_returned(monkeypatch):
     seen, _ = use_transport(monkeypatch, lambda request: httpx2.Response(302, text=""))
-    assert json_request("GET", "https://a.example/") is None
+    with pytest.raises(ServiceError):
+        json_request("GET", "https://a.example/")
     assert len(seen) == 1
 
 
@@ -209,7 +215,8 @@ def test_307_keeps_method_and_body(monkeypatch):
 
 def test_redirect_loop_stops_after_max_hops(monkeypatch):
     seen, _ = use_transport(monkeypatch, lambda request: httpx2.Response(302, headers={"location": "/loop"}))
-    assert json_get("https://a.example/loop") is None
+    with pytest.raises(ServiceError):
+        json_get("https://a.example/loop")
     assert len(seen) == http._MAX_REDIRECTS + 1
 
 

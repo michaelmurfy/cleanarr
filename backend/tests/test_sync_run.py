@@ -307,6 +307,52 @@ def test_a_library_map_failure_marks_the_source_degraded(world):
     assert plays_for() == 2
 
 
+def test_a_jellystat_library_that_fails_to_load_marks_the_source_degraded(world):
+    jellystat = FakeHistory([jellystat_play("bob", T0)], mapping=JELLY_MAP)
+    jellystat.library_error = RuntimeError("one library returned 500")
+    world(radarr=FakeRadarr([MATRIX]), jellystat=jellystat)
+    sync._run_sync(auto_delete=True)
+
+    (history,) = world.histories
+    assert history["degraded"] == ["jellystat"]
+
+
+def test_one_undated_play_keeps_a_title_from_automatic_delete(world):
+    world(
+        radarr=FakeRadarr([movie(603, "The Matrix", added="2000-01-01T00:00:00Z")]),
+        tautulli=FakeHistory([tautulli_play("alice", T0)]),
+        tracearr=FakeHistory([tracearr_play("bob", None)]),
+    )
+    sync._run_sync()
+
+    # The dated play still shows as last watched; it just cannot vouch for the undated one.
+    assert media_rows()["The Matrix"]["last_watched_at"] == T0
+    assert sync.auto_delete_candidates(30, 10) == []
+
+
+def test_the_job_stays_running_while_automatic_delete_works(world, monkeypatch):
+    seen = []
+    monkeypatch.setattr(sync, "run_auto_delete", lambda history=None: seen.append(sync.job_status()["status"]))
+    world(radarr=FakeRadarr([MATRIX]))
+    sync._set_job(status="running")  # as start_sync leaves it
+    sync._run_sync(auto_delete=True)
+
+    assert seen == ["running"]
+    assert sync.job_status()["status"] == "idle"
+
+
+def test_a_sync_error_is_redacted_in_the_job_status(world):
+    class Broken:
+        def movies(self):
+            raise RuntimeError("GET http://radarr.example/api?apikey=abc123def456 failed")
+
+    world(radarr=Broken())
+    sync._run_sync()
+
+    assert sync.job_status()["status"] == "error"
+    assert "abc123def456" not in sync.job_status()["message"]
+
+
 def test_healthy_history_is_passed_through(world):
     world(radarr=FakeRadarr([MATRIX]), tracearr=FakeHistory([tracearr_play("bob", T0)]))
     sync._run_sync(auto_delete=True)
@@ -404,7 +450,7 @@ def test_titles_named_unknown_are_ignored(world):
     rows = unmatched_rows()
     assert list(rows) == ["No Tmdb Film"]
     assert rows["No Tmdb Film"]["kind"] == "no_seerr"
-    assert rows["No Tmdb Film"]["reason"] == "In the library, but Seerr cannot track it: no TMDB id"
+    assert rows["No Tmdb Film"]["reason"] == "No TMDB id, so Seerr cannot track it"
 
 
 def test_seerr_only_rows_are_named_through_a_capped_tmdb_lookup(world, monkeypatch):
@@ -613,7 +659,7 @@ def test_library_only_rows_name_their_source(world):
         "The Matrix": ("radarr_4k", "no_seerr", "absent"),
         "Game of Thrones": ("sonarr", "no_seerr", "absent"),
     }
-    assert rows["The Matrix"]["reason"] == "In the library, but not matched to Seerr"
+    assert rows["The Matrix"]["reason"] == "Not in Seerr"
 
 
 # Tautulli / Jellystat ids

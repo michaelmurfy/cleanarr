@@ -87,6 +87,7 @@ class Jellystat:
     def __init__(self, url: str, api_key: str):
         self.url = tidy_url(url)
         self.history_truncated = False
+        self.library_error: Exception | None = None
         # Only x-api-token: sending it twice trips Jellystat's duplicate-header
         # check (403), and an Authorization header makes it reject the request (401).
         self.headers = {
@@ -131,6 +132,7 @@ class Jellystat:
 
     def library_map(self) -> dict[str, dict[str, Any]]:
         mapping: dict[str, dict[str, Any]] = {}
+        self.library_error = None
         for lib in self.libraries():
             library_id = _pick(lib, "Id", "id")
             collection = str(_pick(lib, "CollectionType", "collectionType") or "").lower()
@@ -139,7 +141,9 @@ class Jellystat:
             fallback = "tv" if collection in {"tvshows", "tv", "series"} else "movie"
             try:
                 items = self.library_items(library_id)
-            except Exception:
+            except Exception as exc:
+                # Keep the other libraries, but let the sync know this map has a hole.
+                self.library_error = exc
                 continue
             for item in items:
                 item_id = str(_pick(item, "Id", "id") or "")

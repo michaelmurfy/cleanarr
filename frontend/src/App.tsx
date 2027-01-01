@@ -1,4 +1,5 @@
-import { FormEvent, InputHTMLAttributes, MouseEvent, ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { CSSProperties, FormEvent, InputHTMLAttributes, MouseEvent, ReactNode, RefObject, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { api, onAuthChange, AuthStatus, IgnoredItem, LogItem, MatchDecision, MediaItem, Person, ServiceTest, ReviewMatch, SyncStatus, UnmatchedItem, WhitelistItem } from "./api";
 import { Brand } from "./Logo";
 
@@ -136,9 +137,108 @@ function loadFilters(): Filters {
 }
 
 function scrollResultsTop() {
-  const page = document.querySelector(".shell > .page");
-  if (page instanceof HTMLElement) page.scrollTo(0, 0);
-  else window.scrollTo(0, 0);
+  // .page scrolls on wide screens, the document on phones.
+  document.querySelector(".shell > .page")?.scrollTo?.(0, 0);
+  if (window.scrollY) window.scrollTo(0, 0);
+}
+
+/* ---------- Motion ----------
+   CSS animates what arrives. These cover what CSS cannot see: a marker moving between
+   two tabs, an element React has already removed, and rows changing place. */
+const LEAVE_MS = 150; // --leave in styles.css
+const EASE = "cubic-bezier(0.2, 0.8, 0.2, 1)";
+
+function stillMotion() {
+  return !window.matchMedia || window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+}
+
+/* Slides the active tab's ::after mark over from the tab that had it. */
+function useSlidingMark<T extends HTMLElement>(active: string) {
+  const ref = useRef<T>(null);
+  const last = useRef<Element | null>(null);
+  useLayoutEffect(() => {
+    const now = ref.current?.querySelector(".active, .on") ?? null;
+    const was = last.current;
+    last.current = now;
+    if (!now || !was?.isConnected || was === now || stillMotion()) return;
+    const from = was.getBoundingClientRect();
+    const to = now.getBoundingClientRect();
+    if (!from.width || !to.width) return;
+    now.animate(
+      // Tabs wrap onto two rows on a phone; a diagonal slide reads as a glitch there.
+      Math.abs(from.top - to.top) < 1
+        ? { transform: [`translateX(${from.left - to.left}px) scaleX(${from.width / to.width})`, "none"] }
+        : { opacity: [0, 1] },
+      { duration: 200, easing: EASE, pseudoElement: "::after" },
+    );
+  }, [active]);
+  return ref;
+}
+
+/* Plays the entry animation backwards once React has removed the element. What is on
+   screen by then is an inert leftover: it holds no focus and takes no clicks. */
+function useLeave<T extends HTMLElement>() {
+  const ref = useRef<T>(null);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    const parent = el?.parentElement;
+    if (!el || !parent) return;
+    parent.querySelectorAll(":scope > .leaving").forEach((old) => old.remove());
+    return () => queueMicrotask(() => {
+      if (el.isConnected || !parent.isConnected || stillMotion()) return;
+      el.inert = true;
+      el.classList.add("leaving");
+      parent.append(el);
+      window.setTimeout(() => el.remove(), LEAVE_MS);
+    });
+  }, []);
+  return ref;
+}
+
+/* Content that opens and closes in place. Must be the last child of its parent. */
+function Fold({ className = "", children }: { className?: string; children: ReactNode }) {
+  const ref = useLeave<HTMLDivElement>();
+  return <div ref={ref} className={`fold ${className}`.trim()}><div>{children}</div></div>;
+}
+
+/* Applies a list update so rows slide to their new places. With `keep`, rows missing
+   from it fade out first. Rows are matched by element, so they need stable keys. */
+async function swapRows(list: HTMLElement | null, update: () => void, keep?: Set<number>, isCurrent = () => true) {
+  if (!list || stillMotion()) return update();
+  const gone = keep
+    ? Array.from(list.children).filter((row): row is HTMLElement =>
+        row instanceof HTMLElement && Boolean(row.dataset.id) && !keep.has(Number(row.dataset.id)))
+    : [];
+  if (gone.length) {
+    const fades = gone.map((row) => {
+      row.inert = true;
+      return row.animate({ opacity: 0, transform: "translateX(-16px)" }, { duration: LEAVE_MS, easing: "ease-in", fill: "forwards" });
+    });
+    // A timer, not `finished`: a background tab pauses animations and must still get its data.
+    await new Promise((resolve) => window.setTimeout(resolve, LEAVE_MS));
+    if (!isCurrent()) {
+      fades.forEach((fade) => fade.cancel());
+      gone.forEach((row) => { row.inert = false; });
+      return;
+    }
+  }
+  const before = new Map(Array.from(list.children, (row) => [row, row.getBoundingClientRect().top]));
+  flushSync(update);
+  const moves = Array.from(list.children, (row) => {
+    const top = row.getBoundingClientRect().top;
+    return { row, top, by: before.has(row) ? before.get(row)! - top : null };
+  });
+  for (const { row, top, by } of moves) {
+    if (top > window.innerHeight || by === 0) continue;
+    row.animate(
+      by === null
+        // Not from zero: when every row is new, that would blink the list away.
+        ? { opacity: [0.3, 1] }
+        // A long haul would only blur past, so far-off rows cover the last stretch.
+        : { transform: [`translateY(${Math.max(-240, Math.min(240, by))}px)`, "none"] },
+      { duration: 200, easing: EASE },
+    );
+  }
 }
 
 function num(value: number | null | undefined) {
@@ -193,7 +293,6 @@ function SyncMeter({ sync }: { sync: SyncStatus }) {
   const exact = finishedAt ? new Date(finishedAt * 1000).toLocaleString() : "";
   const progress = running && sync.percent != null ? Math.max(0, Math.min(100, sync.percent)) : null;
   const counted = running && sync.total ? `${sync.current || 0} / ${sync.total}` : "";
-  const showBar = running;
 
   let label = sync.message || "Synced";
   let meta = ago || "Up to date";
@@ -214,26 +313,24 @@ function SyncMeter({ sync }: { sync: SyncStatus }) {
 
   return (
     <div
-      className={`sync-meter${running ? " live" : ""}${failed ? " fail" : ""}${showBar ? " has-bar" : ""}`}
+      className={`sync-meter${running ? " live" : ""}${failed ? " fail" : ""}`}
       title={tip || label}
       role="status"
       aria-live="polite"
     >
       <span className="sync-meter-mark" aria-hidden="true">
-        {running ? <span className="spinner" /> : <span className={`sync-dot${failed ? " bad" : ""}`} />}
+        {running ? <span className="spinner" /> : <span className={`sync-dot${failed ? " bad" : finishedAt ? "" : " idle"}`} />}
       </span>
       <span className="sync-meter-text">
         <span className="sync-meter-label">{label}</span>
         <span className="sync-meter-meta">{meta}</span>
       </span>
-      {showBar ? (
-        <span className="sync-meter-bar" aria-hidden="true">
-          <i
-            className={progress == null ? "indet" : ""}
-            style={progress != null ? { width: `${Math.max(progress, 4)}%` } : undefined}
-          />
-        </span>
-      ) : null}
+      <span className="sync-meter-bar" aria-hidden="true">
+        <i
+          className={running && progress == null ? "indet" : ""}
+          style={progress != null ? { transform: `scaleX(${Math.max(progress, 4) / 100})` } : undefined}
+        />
+      </span>
     </div>
   );
 }
@@ -250,9 +347,27 @@ function ClearableField({
 }) {
   const filled = Boolean(value);
   const input = useRef<HTMLInputElement>(null);
+  const search = props.type === "search";
+
+  // Each page has at most one search box, so "/" always means the one on screen.
+  useEffect(() => {
+    if (!search) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "/" || event.ctrlKey || event.metaKey || event.altKey) return;
+      const typing = "input:not([type=checkbox]), textarea, select, [contenteditable]";
+      if ((event.target as Element).closest(typing) || document.querySelector(":is(.modal-back, .filter-panel):not(.leaving)")) return;
+      event.preventDefault();
+      input.current?.focus();
+      input.current?.select();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [search]);
+
   return (
     <div className={`clearable ${className}`.trim()}>
       <input
+        {...(search ? { title: 'Press "/" to search, Escape to clear', "aria-keyshortcuts": "/" } : {})}
         {...props}
         ref={input}
         value={value}
@@ -260,7 +375,13 @@ function ClearableField({
         onKeyDown={(e) => {
           props.onKeyDown?.(e);
           // Search filters as you type, so the keyboard's Search key only needs to put the keyboard away.
-          if (e.key === "Enter" && props.type === "search") e.currentTarget.blur();
+          if (e.key === "Enter" && search) e.currentTarget.blur();
+          if (e.key === "Escape" && search && !e.nativeEvent.isComposing) {
+            // Ours, not the browser's: it would clear the box a second way.
+            e.preventDefault();
+            if (value) onValue("");
+            else e.currentTarget.blur();
+          }
         }}
       />
       {/* Not `disabled` when empty: the global button:disabled rule would override its hidden state. */}
@@ -361,18 +482,21 @@ function FilterPanel({
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose]);
 
+  const backdrop = useLeave<HTMLDivElement>();
+  const panel = useLeave<HTMLDivElement>();
+  const typeMark = useSlidingMark<HTMLDivElement>(filters.mediaType);
   const types: [string, string][] = [["", "All"], ["movie", "Movies"], ["tv", "TV"]];
   return (
     <>
-      <div className="filter-backdrop" onClick={onClose} />
-      <div className="filter-panel" role="dialog" aria-label="Filters">
+      <div ref={backdrop} className="filter-backdrop" onClick={onClose} />
+      <div ref={panel} className="filter-panel" role="dialog" aria-label="Filters">
         <div className="filter-panel-head">
           <strong>Filters</strong>
           <button type="button" className="linkish" disabled={!count} onClick={onReset}>Reset</button>
         </div>
         <div className="filter-field">
           <span>Type</span>
-          <div className="segmented" role="group" aria-label="Type">
+          <div ref={typeMark} className="segmented" role="group" aria-label="Type">
             {types.map(([value, label]) => (
               <button key={label} type="button" aria-pressed={filters.mediaType === value} className={filters.mediaType === value ? "on" : ""} onClick={() => patch({ mediaType: value })}>
                 {label}
@@ -418,7 +542,6 @@ function FilterPanel({
         <label className="filter-switch">
           <span>
             <strong>Hide pending requests</strong>
-            <span className="muted">Requested in Seerr but not downloaded yet</span>
           </span>
           <span className="toggle">
             <input type="checkbox" checked={filters.hideUnprocessed} onChange={(e) => patch({ hideUnprocessed: e.target.checked })} />
@@ -429,6 +552,72 @@ function FilterPanel({
       </div>
     </>
   );
+}
+
+function ConfirmDialog({
+  title,
+  action,
+  busyLabel,
+  busy,
+  tone = "danger",
+  onCancel,
+  onConfirm,
+  children,
+}: {
+  title: string;
+  action: string;
+  busyLabel: string;
+  busy: boolean;
+  tone?: "danger" | "primary";
+  onCancel: () => void;
+  onConfirm: () => void;
+  children: ReactNode;
+}) {
+  const back = useLeave<HTMLDivElement>();
+  const cancel = useRef<HTMLButtonElement>(null);
+  const titleId = useId();
+
+  // Start on Cancel, the choice that does no harm, and hand focus back on the way out.
+  useEffect(() => {
+    const opener = document.activeElement;
+    cancel.current?.focus({ preventScroll: true });
+    return () => {
+      if (opener instanceof HTMLElement && opener.isConnected) opener.focus({ preventScroll: true });
+    };
+  }, []);
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !busy) onCancel();
+      if (event.key !== "Tab") return;
+      const buttons = Array.from(back.current?.querySelectorAll<HTMLElement>("button:not(:disabled)") ?? []);
+      const at = buttons.indexOf(document.activeElement as HTMLElement);
+      event.preventDefault();
+      buttons[(at + (event.shiftKey ? -1 : 1) + buttons.length) % buttons.length]?.focus();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [busy, onCancel]);
+
+  return (
+    <div ref={back} className="modal-back" onClick={() => !busy && onCancel()}>
+      <div className="modal" role="dialog" aria-modal="true" aria-labelledby={titleId} aria-busy={busy} onClick={(e) => e.stopPropagation()}>
+        <h2 id={titleId}>{title}</h2>
+        {children}
+        <div className="modal-actions">
+          <button ref={cancel} type="button" className="ghost" disabled={busy} onClick={onCancel}>Cancel</button>
+          <button type="button" className={tone} disabled={busy} onClick={onConfirm}>
+            {busy ? <><span className="spinner" aria-hidden="true" /> {busyLabel}</> : action}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function BulkBar({ children }: { children: ReactNode }) {
+  const ref = useLeave<HTMLDivElement>();
+  return <div ref={ref} className="bulk">{children}</div>;
 }
 
 function parseStamp(value: string | number | null | undefined): number | null {
@@ -458,7 +647,7 @@ function Requester({ name, at }: { name?: string | null; at?: string | number | 
       <div className="requester-name">{name}</div>
       {ts ? (
         <div className="requester-when" title={new Date(ts * 1000).toLocaleString()}>
-          Requested {when(ts)}
+          {when(ts)}
         </div>
       ) : null}
     </div>
@@ -488,14 +677,14 @@ function isInteractive(event: MouseEvent) {
   return Boolean((event.target as HTMLElement).closest("a, button, input, label"));
 }
 
-const SERVICE_META: Record<string, { label: string; short: string; className: string }> = {
-  radarr: { label: "Radarr", short: "Rad", className: "radarr" },
-  radarr_4k: { label: "Radarr 4K", short: "4K", className: "radarr-4k" },
-  sonarr: { label: "Sonarr", short: "Son", className: "sonarr" },
-  seerr: { label: "Seerr", short: "See", className: "seerr" },
-  tautulli: { label: "Tautulli", short: "Tau", className: "tautulli" },
-  tracearr: { label: "Tracearr", short: "Tra", className: "tracearr" },
-  jellystat: { label: "Jellystat", short: "Jel", className: "jellystat" },
+const SERVICE_META: Record<string, { label: string; short: string }> = {
+  radarr: { label: "Radarr", short: "Radarr" },
+  radarr_4k: { label: "Radarr 4K", short: "4K" },
+  sonarr: { label: "Sonarr", short: "Sonarr" },
+  seerr: { label: "Seerr", short: "Seerr" },
+  tautulli: { label: "Tautulli", short: "Tautulli" },
+  tracearr: { label: "Tracearr", short: "Tracearr" },
+  jellystat: { label: "Jellystat", short: "Jellystat" },
 };
 
 function ServiceLinks({ links }: { links?: Record<string, string> }) {
@@ -507,15 +696,14 @@ function ServiceLinks({ links }: { links?: Record<string, string> }) {
         <a
           key={key}
           role="listitem"
-          className={`service-pill ${meta.className}`}
+          className="service-pill"
           href={links?.[key]}
           target="_blank"
           rel="noreferrer"
           title={`Open in ${meta.label}`}
           aria-label={`Open in ${meta.label}`}
         >
-          <span className="service-pill-short">{meta.short}</span>
-          <span className="service-pill-full">{meta.label}</span>
+          {meta.short}
         </a>
       ))}
     </div>
@@ -641,7 +829,7 @@ function Setup({ onDone }: { onDone: (user: string) => void }) {
             />
           </label>
         </div>
-        {error && <p className="error">{error}</p>}
+        {error && <p className="error" role="alert">{error}</p>}
         <button className="primary" type="submit">Create account</button>
       </form>
     </div>
@@ -672,17 +860,21 @@ function Login({ status, ssoError, onDone }: { status: AuthStatus | null; ssoErr
   const [password, setPassword] = useState("");
   const [error, setError] = useState(ssoError ? SSO_ERRORS[ssoError] || "Single sign-on failed." : "");
   const [redirecting, setRedirecting] = useState(false);
+  const [busy, setBusy] = useState(false);
   const sso = status?.sso.enabled ? status.sso : null;
   const passwordLogin = status?.password_login ?? true;
 
   async function submit(event: FormEvent) {
     event.preventDefault();
     setError("");
+    setBusy(true);
     try {
       const result = await api.login(username, password);
       onDone(result.username);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Login failed");
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -691,7 +883,6 @@ function Login({ status, ssoError, onDone }: { status: AuthStatus | null; ssoErr
       <form className="login-card" onSubmit={submit}>
         <Brand />
         <h1>Sign in</h1>
-        <p className="muted">Find the titles nobody watches, keep the ones that matter.</p>
         {sso && (
           <a
             className={`sso-button${redirecting ? " busy" : ""}`}
@@ -729,7 +920,7 @@ function Login({ status, ssoError, onDone }: { status: AuthStatus | null; ssoErr
           </div>
         )}
         {error && <p className="error" role="alert">{error}</p>}
-        {passwordLogin && <button className={sso ? "ghost login-submit" : "primary"} type="submit">Continue</button>}
+        {passwordLogin && <button className={sso ? "ghost login-submit" : "primary"} type="submit" disabled={busy}>Continue</button>}
       </form>
     </div>
   );
@@ -785,7 +976,9 @@ function useKeyboardAware() {
         if (isField(document.activeElement)) return;
         setOpen(false);
         sawKeyboard = false;
-        if (window.scrollY || document.documentElement.scrollTop) window.scrollTo(0, 0);
+        // Only undo the keyboard's shove on a page that cannot scroll itself, or the reader loses their place.
+        const doc = document.documentElement;
+        if ((window.scrollY || doc.scrollTop) && doc.scrollHeight <= window.innerHeight) window.scrollTo(0, 0);
       }, 120);
     };
 
@@ -805,10 +998,19 @@ function useKeyboardAware() {
       }
     };
 
+    // Safari sends no focusout when a focused field is removed (the sign-in form), which left the bars hidden.
+    const removed = new MutationObserver(() => {
+      if (!root.classList.contains("keyboard-open") || isField(document.activeElement)) return;
+      setOpen(false);
+      sawKeyboard = false;
+    });
+    removed.observe(document.body, { childList: true, subtree: true });
+
     document.addEventListener("focusin", onFocusIn);
     document.addEventListener("focusout", onFocusOut);
     vv?.addEventListener("resize", onViewport);
     return () => {
+      removed.disconnect();
       document.removeEventListener("focusin", onFocusIn);
       document.removeEventListener("focusout", onFocusOut);
       vv?.removeEventListener("resize", onViewport);
@@ -820,7 +1022,18 @@ function useKeyboardAware() {
 }
 
 function Shell({ user, onLogout }: { user: string; onLogout: () => void }) {
-  const [page, setPage] = useState<Page>(pageFromLocation);
+  // `move` is which way the tab strip went, so the new page comes in from that side.
+  const [{ page, move }, setNav] = useState<{ page: Page; move: "none" | "forward" | "back" }>(
+    () => ({ page: pageFromLocation(), move: "none" }),
+  );
+  const show = useCallback((next: Page, still = false) => setNav((current) => current.page === next ? current : {
+    page: next,
+    move: still ? "none" : PAGES.indexOf(next) > PAGES.indexOf(current.page) ? "forward" : "back",
+  }), []);
+  // On phones the document scrolls, so a new tab would otherwise open part-way down.
+  useLayoutEffect(() => { if (window.scrollY) window.scrollTo(0, 0); }, [page]);
+  const navTop = useSlidingMark<HTMLElement>(page);
+  const navBottom = useSlidingMark<HTMLElement>(page);
   const [sync, setSync] = useState<SyncStatus>({ status: "idle", message: "" });
   const [unmatchedCount, setUnmatchedCount] = useState(0);
   const [unmatchedLoaded, setUnmatchedLoaded] = useState(false);
@@ -828,20 +1041,21 @@ function Shell({ user, onLogout }: { user: string; onLogout: () => void }) {
 
   // replace: for redirects, so Back does not bounce straight back to the page we left.
   const go = useCallback((next: Page, replace = false) => {
-    setPage(next);
+    show(next);
     if (pageFromLocation() === next) return;
     const url = `/${next}`;
     if (replace) window.history.replaceState(null, "", url);
     else window.history.pushState(null, "", url);
-  }, []);
+  }, [show]);
 
   useEffect(() => {
     const slug = window.location.pathname.replace(/^\/+|\/+$/g, "");
     if (slug && !isPage(slug)) window.history.replaceState(null, "", "/library");
-    const onPop = () => setPage(pageFromLocation());
+    // Safari's edge swipe has already animated the page across by the time this fires.
+    const onPop = (event: PopStateEvent) => show(pageFromLocation(), event.hasUAVisualTransition);
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
-  }, []);
+  }, [show]);
 
   function refreshUnmatched() {
     api.unmatched({ page_size: "1" }).then((data) => {
@@ -876,11 +1090,11 @@ function Shell({ user, onLogout }: { user: string; onLogout: () => void }) {
   const navItems = NAV_ITEMS.filter((item) => item.id !== "unmatched" || unmatchedCount > 0);
 
   return (
-    <div className="shell">
+    <div className="shell" data-move={move}>
       <header className="topbar">
         <div className="topbar-main">
           <Brand compact />
-          <nav className="nav nav-top" aria-label="Primary">
+          <nav ref={navTop} className="nav nav-top" aria-label="Primary">
             {navItems.map((item) => (
               <button
                 key={item.id}
@@ -948,7 +1162,7 @@ function Shell({ user, onLogout }: { user: string; onLogout: () => void }) {
       )}
       {page === "logs" && <Logs sync={sync} />}
       {page === "settings" && <Settings />}
-      <nav className="nav-bottom" aria-label="Primary">
+      <nav ref={navBottom} className="nav-bottom" aria-label="Primary">
         {navItems.map((item) => (
           <button
             key={item.id}
@@ -969,15 +1183,15 @@ function Shell({ user, onLogout }: { user: string; onLogout: () => void }) {
 }
 
 // Placeholder cards shaped like real rows, so first load reads as "arriving" rather than a line of text.
-function SkeletonRows({ columns, count = 6 }: { columns: number; count?: number }) {
+function SkeletonRows({ columns, count = 6, plain = false }: { columns: number; count?: number; plain?: boolean }) {
   return (
     <>
       {Array.from({ length: count }, (_, i) => (
         <tr className="skeleton-row" key={i} aria-hidden="true">
-          <td className="tick-cell" data-label=""><span className="sk sk-tick" /></td>
+          {plain ? null : <td className="tick-cell" data-label=""><span className="sk sk-tick" /></td>}
           <td data-label="Title">
             <div className="title-cell">
-              <span className="sk sk-poster" />
+              {plain ? null : <span className="sk sk-poster" />}
               <div className="sk-lines">
                 <span className="sk sk-line" style={{ width: `${58 - (i % 3) * 9}%` }} />
                 <span className="sk sk-chip" />
@@ -985,7 +1199,7 @@ function SkeletonRows({ columns, count = 6 }: { columns: number; count?: number 
               </div>
             </div>
           </td>
-          {Array.from({ length: columns - 2 }, (_, col) => (
+          {Array.from({ length: columns - (plain ? 1 : 2) }, (_, col) => (
             <td className="sk-cell" key={col}>
               <span className="sk sk-line sk-thin" style={{ width: `${[46, 62, 30, 70, 54, 40, 58][(col + i) % 7]}%` }} />
             </td>
@@ -996,19 +1210,21 @@ function SkeletonRows({ columns, count = 6 }: { columns: number; count?: number 
   );
 }
 
-// First successful load flips `loaded`, and `flow` stays on just long enough for the rows to ease in.
+// Call before a request; the returned check is false once a newer one has started,
+// so a slow response cannot overwrite a fresher one.
+function useLatest() {
+  const latest = useRef(0);
+  return useCallback(() => {
+    const mine = ++latest.current;
+    return () => mine === latest.current;
+  }, []);
+}
+
+// Skeleton rows show until the first successful load, not on later reloads.
 function useFirstLoad() {
   const [loaded, setLoaded] = useState(false);
-  const [flow, setFlow] = useState(false);
-  const done = useRef(false);
-  const markLoaded = useCallback(() => {
-    if (done.current) return;
-    done.current = true;
-    setLoaded(true);
-    setFlow(true);
-    window.setTimeout(() => setFlow(false), 1100);
-  }, []);
-  return { loaded, flow, markLoaded };
+  const markLoaded = useCallback(() => setLoaded(true), []);
+  return { loaded, markLoaded };
 }
 
 function Library({
@@ -1033,8 +1249,16 @@ function Library({
   const [pending, setPending] = useState<null | { blacklist: boolean }>(null);
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(true);
-  const { loaded, flow, markLoaded } = useFirstLoad();
+  const { loaded, markLoaded } = useFirstLoad();
   const prevSync = useRef(sync.status);
+  const begin = useLatest();
+  // Reloads after an action must use the filters as they are then, not as they were at the click.
+  const filtersRef = useRef(filters);
+  filtersRef.current = filters;
+  const rows = useRef<HTMLTableSectionElement>(null);
+  const statsMark = useSlidingMark<HTMLDivElement>(`${filters.watched}|${filters.maxRating}`);
+  // The search the listed rows answer; the box itself may already be ahead of it.
+  const [shownQ, setShownQ] = useState(filters.q);
 
   useEffect(() => {
     sessionStorage.setItem(FILTERS_KEY, JSON.stringify(filters));
@@ -1047,7 +1271,10 @@ function Library({
     return () => window.clearTimeout(timer);
   }, [qInput]);
 
-  async function load(next = filters) {
+  // "remove" after an action, "move" when the view changed; typing in search never animates.
+  async function load(motion?: "move" | "remove") {
+    const next = filtersRef.current;
+    const isCurrent = begin();
     setLoading(true);
     try {
       const data = await api.library({
@@ -1063,23 +1290,31 @@ function Library({
         requester: next.requester,
         hide_unprocessed: next.hideUnprocessed ? "true" : "false",
       });
+      if (!isCurrent()) return;
       const pages = data.stats.pages || 1;
       if (next.page > pages) {
         setFilters((current) => ({ ...current, page: pages }));
         return;
       }
-      setItems(data.items);
-      setStats(data.stats);
-      setSync(data.sync);
-      onUnmatchedCount(data.stats.unmatched || 0);
-      markLoaded();
+      const update = () => {
+        setItems(data.items);
+        setStats(data.stats);
+        setShownQ(next.q);
+        setSync(data.sync);
+        onUnmatchedCount(data.stats.unmatched || 0);
+        markLoaded();
+      };
+      if (!motion) return update();
+      await swapRows(rows.current, update, motion === "remove" ? new Set(data.items.map((item) => item.id)) : undefined, isCurrent);
+    } catch (err) {
+      if (isCurrent()) throw err;
     } finally {
-      setLoading(false);
+      if (isCurrent()) setLoading(false);
     }
   }
 
   useEffect(() => {
-    load().catch((err) => setError(err.message));
+    load(filters.q === shownQ ? "move" : undefined).catch((err) => setError(err.message));
   }, [filters.q, filters.mediaType, filters.watched, filters.sort, filters.reverse, filters.page, filters.pageSize, filters.staleDays, filters.maxRating, filters.requester, filters.hideUnprocessed]);
 
   useEffect(() => {
@@ -1122,6 +1357,11 @@ function Library({
     });
   }
 
+  function clearSearch() {
+    setQInput("");
+    patch({ q: "" });
+  }
+
   function toggle(id: number) {
     setSelected((current) => {
       const next = new Set(current);
@@ -1143,11 +1383,14 @@ function Library({
         title: item.title,
       }));
       const result = await api.cleanup(payload, pending.blacklist);
-      const failed = result.results.filter((row) => !row.ok);
-      if (failed.length) setError(failed.map((row) => `${row.title}: ${row.error}`).join(" · "));
+      // A title can be deleted and still not banned, which is just as much something to say.
+      const problems = result.results.filter((row) => !row.ok || row.ban_error);
+      if (problems.length) {
+        setError(problems.map((row) => `${row.title}: ${row.ok ? `deleted but not banned. ${row.ban_error}` : row.error}`).join(" · "));
+      }
       setSelected(new Set());
       setPending(null);
-      await load(filters);
+      await load("remove");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Cleanup failed");
     } finally {
@@ -1165,7 +1408,7 @@ function Library({
         pattern: item.title,
         note: "Kept from library",
       });
-      await load(filters);
+      await load("remove");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not whitelist");
     }
@@ -1178,43 +1421,37 @@ function Library({
     setError("");
     try {
       await api.removeWhitelist(item.whitelist_id);
-      await load(filters);
+      await load("remove");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not remove whitelist rule");
     }
   }
 
   const pages = stats.pages || 1;
+  const maxSize = Math.max(1, ...items.map((item) => item.size_bytes || 0));
 
   return (
-    <div className={`page library-page${loaded ? "" : " is-loading"}${flow ? " flow-in" : ""}`}>
-      <div className="page-head">
-        <div>
-          <h2>Library</h2>
-          <p className="page-intro muted">
-            Everything Radarr and Sonarr hold, with watch history and who requested it. Pick titles to delete, or whitelist the ones to keep.
-          </p>
-        </div>
-      </div>
-      <div className="stats">
+    <div className={`page library-page${loaded ? "" : " is-loading"}`}>
+      <h2>Library</h2>
+      <div ref={statsMark} className="stats">
         <button className={`stat ${!filters.watched && !filters.maxRating ? "active" : ""}`} onClick={() => patch({ watched: "", maxRating: "" })}>
-          <span className="muted">Matching titles</span><b>{num(stats.count)}</b>
+          <span>Matching titles</span><b>{num(stats.count)}</b>
         </button>
-        <button className={`stat never ${filters.watched === "never" ? "active" : ""}`} onClick={() => patch(filters.watched === "never" ? { watched: "" } : { watched: "never", sort: "size", reverse: false })}>
-          <span className="muted">Never watched</span><b>{num(stats.never_watched)}</b>
+        <button className={`stat ${filters.watched === "never" ? "active" : ""}`} onClick={() => patch(filters.watched === "never" ? { watched: "" } : { watched: "never", sort: "size", reverse: false })}>
+          <span>Never watched</span><b>{num(stats.never_watched)}</b>
         </button>
-        <button className={`stat stale ${filters.watched === "stale" ? "active" : ""}`} onClick={() => patch(filters.watched === "stale" ? { watched: "" } : { watched: "stale", sort: "oldest", reverse: false })}>
-          <span className="muted">Stale / unwatched</span><b>{num(stats.stale)}</b>
+        <button className={`stat ${filters.watched === "stale" ? "active" : ""}`} onClick={() => patch(filters.watched === "stale" ? { watched: "" } : { watched: "stale", sort: "oldest", reverse: false })}>
+          <span>Stale / unwatched</span><b>{num(stats.stale)}</b>
         </button>
-        <button className={`stat pending ${filters.watched === "requested" ? "active" : ""}`} onClick={() => patch(filters.watched === "requested" ? { watched: "" } : { watched: "requested", maxRating: "", sort: "title", reverse: false })}>
-          <span className="muted">Requested</span><b>{num(stats.requested)}</b>
+        <button className={`stat ${filters.watched === "requested" ? "active" : ""}`} onClick={() => patch(filters.watched === "requested" ? { watched: "" } : { watched: "requested", maxRating: "", sort: "title", reverse: false })}>
+          <span>Requested</span><b>{num(stats.requested)}</b>
         </button>
-        <button className={`stat ok ${filters.watched === "protected" ? "active" : ""}`} onClick={() => patch(filters.watched === "protected" ? { watched: "" } : { watched: "protected", maxRating: "", sort: "title", reverse: false })}>
-          <span className="muted">Protected</span><b>{num(stats.whitelisted)}</b>
+        <button className={`stat ${filters.watched === "protected" ? "active" : ""}`} onClick={() => patch(filters.watched === "protected" ? { watched: "" } : { watched: "protected", maxRating: "", sort: "title", reverse: false })}>
+          <span>Protected</span><b>{num(stats.whitelisted)}</b>
         </button>
         {unmatchedCount > 0 && (
           <button className="stat warn" onClick={onOpenUnmatched}>
-            <span className="muted">Unmatched</span><b>{num(unmatchedCount)}</b>
+            <span>Unmatched</span><b>{num(unmatchedCount)}</b>
           </button>
         )}
       </div>
@@ -1251,8 +1488,8 @@ function Library({
           </button>
         </div>
       ) : null}
-      {error && <p className="error">{error}</p>}
-      <div className="table-wrap">
+      {error && <p className="error" role="alert">{error}</p>}
+      <div className={`table-wrap${loading && loaded ? " refreshing" : ""}`} aria-busy={loading}>
         <table>
           <thead>
             <tr>
@@ -1260,6 +1497,7 @@ function Library({
                 <input
                   className="tick"
                   type="checkbox"
+                  aria-label="Select every title on this page"
                   checked={items.length > 0 && items.every((item) => item.whitelisted || selected.has(item.id)) && items.some((item) => !item.whitelisted)}
                   onChange={(e) => setSelected(e.target.checked ? new Set(items.filter((item) => !item.whitelisted).map((item) => item.id)) : new Set())}
                 />
@@ -1274,10 +1512,11 @@ function Library({
               <th className="col-links">Links</th>
             </tr>
           </thead>
-          <tbody>
+          <tbody ref={rows}>
             {items.map((item) => (
               <tr
                 key={item.id}
+                data-id={item.id}
                 className={`${item.whitelisted ? "is-protected" : "clickable"} ${selected.has(item.id) ? "selected" : ""}`}
                 onClick={(event) => {
                   if (item.whitelisted || isInteractive(event)) return;
@@ -1285,7 +1524,7 @@ function Library({
                 }}
               >
                 <td className="tick-cell" data-label="">
-                  <input className="tick" type="checkbox" disabled={item.whitelisted} checked={selected.has(item.id)} onChange={() => toggle(item.id)} />
+                  <input className="tick" type="checkbox" aria-label={`Select ${item.title}`} disabled={item.whitelisted} checked={selected.has(item.id)} onChange={() => toggle(item.id)} />
                 </td>
                 <td data-label="Title">
                   <div className="title-cell">
@@ -1296,15 +1535,11 @@ function Library({
                         {item.year ? <span className="muted title-year">({item.year})</span> : null}
                       </div>
                       <div className="title-meta">
-                        <span className={`type-chip ${item.media_type}`}>{item.media_type === "movie" ? "Movie" : "TV"}</span>
-                        {availabilityLabel(item.availability) ? <span className={`chip ${item.availability === "requested" ? "pending" : "partial"}`}>{availabilityLabel(item.availability)}</span> : null}
-                        {item.whitelisted
-                          ? <>
-                              <span className="chip ok" title={item.whitelist_reason}>Release Whitelisted</span>
-                              <button type="button" className="keep-btn unprotect-btn desktop-only" onClick={() => unprotect(item)}>Unprotect</button>
-                            </>
-                          : <button type="button" className="keep-btn desktop-only" onClick={() => keep(item)}>Whitelist</button>}
+                        <span className="type-chip">{item.media_type === "movie" ? "Movie" : "TV"}</span>
+                        {availabilityLabel(item.availability) ? <span className={`chip ${item.availability === "requested" ? "" : "partial"}`}>{availabilityLabel(item.availability)}</span> : null}
+                        {item.whitelisted ? <span className="chip ok" title={item.whitelist_reason}>Whitelisted</span> : null}
                       </div>
+                      <MatchNote requester={item.match_requester} watchers={item.match_watchers} />
                       <div className="card-stats" aria-hidden="true">
                         <span>{item.rating != null ? `${Number(item.rating).toFixed(1)}/10` : "No rating"}</span>
                         <span>{item.availability === "requested" ? "Not downloaded" : when(item.last_watched_at)}</span>
@@ -1333,15 +1568,13 @@ function Library({
                   </span>
                 </td>
                 <td className={`col-requested${item.requested_by ? "" : " cell-empty"}`} data-label="Requested by"><span className="cell-value"><Requester name={item.requested_by} at={item.requested_at} /></span></td>
-                <td className="col-size" data-label="Size"><span className="cell-value">{bytes(item.size_bytes)}</span></td>
+                <td className="col-size" data-label="Size" style={{ "--share": (item.size_bytes || 0) / maxSize } as CSSProperties}><span className="cell-value">{bytes(item.size_bytes)}</span></td>
                 <td className="col-links" data-label="Links">
                   <div className="row-actions">
                     <ServiceLinks links={item.links} />
-                    <div className="mobile-only card-actions">
-                      {item.whitelisted
-                        ? <button type="button" className="keep-btn unprotect-btn" onClick={() => unprotect(item)}>Unprotect</button>
-                        : <button type="button" className="keep-btn" onClick={() => keep(item)}>Whitelist</button>}
-                    </div>
+                    {item.whitelisted
+                      ? <button type="button" className="ghost card-keep" onClick={() => unprotect(item)}>Unprotect</button>
+                      : <button type="button" className="ghost card-keep" onClick={() => keep(item)}>Whitelist</button>}
                   </div>
                 </td>
               </tr>
@@ -1350,23 +1583,32 @@ function Library({
             {!items.length && loaded && (
               <tr>
                 <td colSpan={9} className="empty">
-                  {loading ? (
-                    <strong>Loading…</strong>
-                  ) : (
                     <>
-                      <strong>Nothing to show here</strong>
                       <span>
-                        {filters.watched === "protected"
-                          ? "No library titles match the current whitelist."
-                          : filters.watched === "requested"
-                            ? "Nothing is sitting in a requested, not-downloaded state."
-                            : filterCount ? "No titles match these filters." : "No titles match this search."}
+                        {shownQ
+                          ? `No titles match “${shownQ}”${filterCount || filters.requester ? " with these filters" : ""}.`
+                          : filters.watched === "protected"
+                            ? "Nothing protected."
+                            : filters.watched === "requested"
+                              ? "No pending requests."
+                              : !filterCount && !filters.requester && !sync.finished_at
+                                ? "Nothing synced yet."
+                                : "No titles match these filters."}
                       </span>
-                      {filterCount ? (
-                        <button type="button" className="ghost small-btn empty-action" onClick={resetFilters}>Reset filters</button>
+                      {filters.q ? (
+                        <button type="button" className="ghost small-btn empty-action" onClick={clearSearch}>Clear search</button>
+                      ) : null}
+                      {filterCount || filters.requester ? (
+                        <button type="button" className="ghost small-btn empty-action" onClick={() => { resetFilters(); patch({ requester: "" }); }}>Reset filters</button>
+                      ) : null}
+                      {/* Matches the default view leaves out: offer the filter that lists them. */}
+                      {filters.q && filters.watched !== "protected" && stats.whitelisted > 0 ? (
+                        <button type="button" className="ghost small-btn empty-action" onClick={() => patch({ watched: "protected", maxRating: "" })}>Show {num(stats.whitelisted)} protected</button>
+                      ) : null}
+                      {filters.q && filters.hideUnprocessed && filters.watched !== "requested" && stats.requested > 0 ? (
+                        <button type="button" className="ghost small-btn empty-action" onClick={() => patch({ watched: "requested", maxRating: "" })}>Show {num(stats.requested)} requested</button>
                       ) : null}
                     </>
-                  )}
                 </td>
               </tr>
             )}
@@ -1374,9 +1616,9 @@ function Library({
         </table>
       </div>
       <div className="pager">
-        <span className="muted">{num(stats.count)} titles · {bytes(stats.size_bytes || 0)}</span>
+        <span className="muted">{num(stats.count)} title{stats.count === 1 ? "" : "s"}{stats.size_bytes ? ` · ${bytes(stats.size_bytes)}` : ""}</span>
         <div className="spacer" />
-        <select value={filters.pageSize} onChange={(e) => patch({ pageSize: e.target.value })}>
+        <select aria-label="Titles per page" value={filters.pageSize} onChange={(e) => patch({ pageSize: e.target.value })}>
           <option value="25">25 / page</option>
           <option value="50">50 / page</option>
           <option value="100">100 / page</option>
@@ -1386,35 +1628,46 @@ function Library({
         <button className="ghost" disabled={(stats.page || 1) >= pages} onClick={() => { setFilters((current) => ({ ...current, page: current.page + 1 })); scrollResultsTop(); }}>Next</button>
       </div>
       {selected.size > 0 && (
-        <div className="bulk">
+        <BulkBar>
           <strong>{selected.size} selected</strong>
           <span className="muted">{bytes(selectedSize)}</span>
           <div className="spacer" />
           <button className="ghost" onClick={() => setPending({ blacklist: true })}>Ban in Seerr + delete</button>
           <button className="danger" onClick={() => setPending({ blacklist: false })}>Delete from disk</button>
-        </div>
+        </BulkBar>
       )}
       {pending && (
-        <div className="modal-back" onClick={() => !busy && setPending(null)}>
-          <div className="modal" onClick={(e) => e.stopPropagation()}>
-            <h2>{pending.blacklist ? "Ban and delete" : "Delete from disk"}</h2>
-            <p>
-              This removes {selectedItems.length} title{selectedItems.length === 1 ? "" : "s"} from Radarr/Sonarr
-              {pending.blacklist ? ", blacklists them in Seerr," : ""} and deletes the files. Whitelisted titles are skipped. Filters stay where they are.
-            </p>
-            <ul>
-              {selectedItems.slice(0, 8).map((item) => <li key={item.id}>{item.title}</li>)}
-              {selectedItems.length > 8 && <li>…and {selectedItems.length - 8} more</li>}
-            </ul>
-            <div className="modal-actions">
-              <button className="ghost" disabled={busy} onClick={() => setPending(null)}>Cancel</button>
-              <button className="danger" disabled={busy} onClick={confirm}>{busy ? "Working…" : "Confirm"}</button>
-            </div>
-          </div>
-        </div>
+        <ConfirmDialog
+          title={pending.blacklist ? "Ban and delete" : "Delete from disk"}
+          action={`${pending.blacklist ? "Ban and delete" : "Delete"} ${selectedItems.length} title${selectedItems.length === 1 ? "" : "s"}`}
+          busyLabel="Deleting…"
+          busy={busy}
+          onCancel={() => setPending(null)}
+          onConfirm={confirm}
+        >
+          <p>
+            This removes {selectedItems.length} title{selectedItems.length === 1 ? "" : "s"} from Radarr/Sonarr
+            {pending.blacklist ? ", blacklists them in Seerr," : ""} and deletes the files. Whitelisted titles are skipped.
+          </p>
+          <ul>
+            {selectedItems.slice(0, 8).map((item) => <li key={item.id}>{item.title}</li>)}
+            {selectedItems.length > 8 && <li>…and {selectedItems.length - 8} more</li>}
+          </ul>
+        </ConfirmDialog>
       )}
     </div>
   );
+}
+
+// Why a search hit is listed when its title does not say.
+function MatchNote({ requester, watchers = [] }: { requester?: string; watchers?: string[] }) {
+  const parts = [
+    requester ? `requester ${requester}` : "",
+    watchers.length
+      ? `watcher${watchers.length === 1 ? "" : "s"} ${watchers.slice(0, 3).join(", ")}${watchers.length > 3 ? ` +${watchers.length - 3}` : ""}`
+      : "",
+  ].filter(Boolean);
+  return parts.length ? <div className="match-note muted">Matched {parts.join(" · ")}</div> : null;
 }
 
 const MATCH_REVIEW_CHIP: Record<string, string> = {
@@ -1423,28 +1676,29 @@ const MATCH_REVIEW_CHIP: Record<string, string> = {
 };
 
 const MATCH_REVIEW_WHY: Record<string, string> = {
-  title: "Seerr had no id Radarr/Sonarr recognised, so it was matched on the name alone.",
-  title_alt: "Matched through one of this title's alternate names in the same year.",
+  title: "Name only",
+  title_alt: "Alternate title, same year",
 };
 
 function MatchReview({
   items,
   busy,
   error,
+  rows,
   onDecide,
 }: {
   items: ReviewMatch[];
   busy: boolean;
   error: string;
+  rows: RefObject<HTMLTableSectionElement | null>;
   onDecide: (item: ReviewMatch, action: "unlink" | "keep") => void;
 }) {
   return (
     <>
-      <p className="muted review-intro">
-        These Seerr requests were attached to a library title by name, not by id. Keep the ones that are right; unlink
-        the ones Seerr got wrong so the request stops showing against the wrong title.
+      <p className="review-intro">
+        Matched by name, not ID. Keep or unlink each one.
       </p>
-      {error && <p className="error">{error}</p>}
+      {error && <p className="error" role="alert">{error}</p>}
       <div className="table-wrap">
         <table>
           <thead>
@@ -1456,15 +1710,15 @@ function MatchReview({
               <th></th>
             </tr>
           </thead>
-          <tbody>
+          <tbody ref={rows}>
             {items.map((item) => (
-              <tr key={item.id} className="review-row">
+              <tr key={item.id} data-id={item.id} className="review-row">
                 <td data-label="Title">
                   <strong>{item.title}</strong>
                   {item.year ? <span className="muted title-year">({item.year})</span> : null}
                   <div className="title-meta">
-                    <span className={`type-chip ${item.media_type}`}>{item.media_type === "tv" ? "TV" : "Movie"}</span>
-                    <span className="chip warn">{MATCH_REVIEW_CHIP[item.via] || "Name match"}</span>
+                    <span className="type-chip">{item.media_type === "tv" ? "TV" : "Movie"}</span>
+                    <span className="chip partial">{MATCH_REVIEW_CHIP[item.via] || "Name match"}</span>
                   </div>
                 </td>
                 <td className="col-seerr" data-label="Seerr request">
@@ -1486,8 +1740,7 @@ function MatchReview({
               <tr>
                 <td colSpan={5} className="empty">
                   <strong>Nothing to check</strong>
-                  <span>Every Seerr request is matched by id, or you have already checked it.</span>
-                </td>
+                                  </td>
               </tr>
             )}
           </tbody>
@@ -1516,7 +1769,7 @@ function Unmatched({
   const [total, setTotal] = useState(0);
   const [pages, setPages] = useState(1);
   const [loading, setLoading] = useState(true);
-  const { loaded, flow, markLoaded } = useFirstLoad();
+  const { loaded, markLoaded } = useFirstLoad();
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -1528,6 +1781,14 @@ function Unmatched({
   const [showDecisions, setShowDecisions] = useState(false);
   const firstLoad = useRef(true);
   const prevSync = useRef(sync.status);
+  const begin = useLatest();
+  // Reloads after an action must use the search as it is then, not as it was at the click.
+  const query = useRef({ q, kind, mediaType, page });
+  query.current = { q, kind, mediaType, page };
+  const rows = useRef<HTMLTableSectionElement>(null);
+  const reviewRows = useRef<HTMLTableSectionElement>(null);
+  const statsMark = useSlidingMark<HTMLDivElement>(kind);
+  const [shownQ, setShownQ] = useState("");
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -1537,37 +1798,53 @@ function Unmatched({
     return () => window.clearTimeout(timer);
   }, [qInput]);
 
-  async function load(nextPage = page) {
+  async function load(motion?: "move" | "remove") {
+    const next = query.current;
+    const isCurrent = begin();
     setLoading(true);
     try {
       const data = await api.unmatched({
-        q,
-        kind,
-        media_type: mediaType,
-        page: String(nextPage),
+        q: next.q,
+        kind: next.kind,
+        media_type: next.mediaType,
+        page: String(next.page),
         page_size: "50",
       });
-      setItems(data.items);
-      setStats(data.stats);
-      setTotal(data.total);
-      setPages(data.pages || 1);
+      if (!isCurrent()) return;
+      const update = () => {
+        setItems(data.items);
+        setStats(data.stats);
+        setTotal(data.total);
+        setPages(data.pages || 1);
+        setShownQ(next.q);
+      };
+      if (motion) await swapRows(rows.current, update, motion === "remove" ? new Set(data.items.map((item) => item.id)) : undefined, isCurrent);
+      else update();
+      if (!isCurrent()) return;
       setSync(data.sync);
       onUnmatchedCount(data.stats.actionable ?? data.stats.count ?? 0);
       if (firstLoad.current) {
         firstLoad.current = false;
-        if (kind === "seerr_missing" && !data.stats.seerr_missing && data.stats.review) setKind("review");
+        if (next.kind === "seerr_missing" && !data.stats.seerr_missing && data.stats.review) setKind("review");
       }
       const [ignoredData, reviewData, decisionData] = await Promise.all([
         data.stats.ignored ? api.ignoredUnmatched() : Promise.resolve({ items: [] as IgnoredItem[] }),
         data.stats.review ? api.reviewMatches() : Promise.resolve({ items: [] as ReviewMatch[] }),
         data.stats.decided ? api.matchDecisions() : Promise.resolve({ items: [] as MatchDecision[] }),
       ]);
+      if (!isCurrent()) return;
       setIgnored(ignoredData.items);
-      setReviews(reviewData.items);
-      setDecisions(decisionData.items);
-      markLoaded();
+      const updateReviews = () => {
+        setReviews(reviewData.items);
+        setDecisions(decisionData.items);
+        markLoaded();
+      };
+      if (motion) await swapRows(reviewRows.current, updateReviews, new Set(reviewData.items.map((item) => item.id)), isCurrent);
+      else updateReviews();
+    } catch (err) {
+      if (isCurrent()) throw err;
     } finally {
-      setLoading(false);
+      if (isCurrent()) setLoading(false);
     }
   }
 
@@ -1578,7 +1855,7 @@ function Unmatched({
       const result = await api.ignoreUnmatched(ids);
       setSelected(new Set());
       onUnmatchedCount(result.remaining);
-      await load(page);
+      await load("remove");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not ignore those titles");
     } finally {
@@ -1588,14 +1865,14 @@ function Unmatched({
 
   async function decide(item: ReviewMatch, action: "unlink" | "keep") {
     if (action === "unlink" && !window.confirm(
-      `Detach the Seerr request${item.seerr_title ? ` for “${item.seerr_title}”` : ""} from “${item.title}”? Cleanarr will not attach it again on later syncs.`,
+      `Detach the Seerr request${item.seerr_title ? ` for “${item.seerr_title}”` : ""} from “${item.title}”? It stays unlinked on later syncs.`,
     )) return;
     setBusy(true);
     setError("");
     try {
       const result = await api.decideMatch(item.id, action);
       onUnmatchedCount(result.remaining);
-      await load(page);
+      await load("remove");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not save that decision");
     } finally {
@@ -1608,7 +1885,7 @@ function Unmatched({
     setError("");
     try {
       await api.undoMatchDecision(id);
-      await load(page);
+      await load("remove");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not undo that decision");
     } finally {
@@ -1630,7 +1907,7 @@ function Unmatched({
   }
 
   useEffect(() => {
-    load(page).catch(() => undefined);
+    load(q === shownQ ? "move" : undefined).catch(() => undefined);
   }, [q, kind, mediaType, page]);
 
   useEffect(() => {
@@ -1639,7 +1916,7 @@ function Unmatched({
 
   useEffect(() => {
     if (prevSync.current === "running" && sync.status !== "running") {
-      load(page).catch(() => undefined);
+      load().catch(() => undefined);
     }
     prevSync.current = sync.status;
   }, [sync.status]);
@@ -1675,7 +1952,7 @@ function Unmatched({
       setSelected(new Set());
       setPending(null);
       onUnmatchedCount(result.remaining);
-      if (result.remaining) await load(page);
+      if (result.remaining) await load("remove");
     } catch (err) {
       setError(
         err instanceof Error
@@ -1690,44 +1967,42 @@ function Unmatched({
   }
 
   return (
-    <div className={`page${loaded ? "" : " is-loading"}${flow ? " flow-in" : ""}`}>
+    <div className={`page${loaded ? "" : " is-loading"}`}>
       <h2>Unmatched</h2>
-      <p className="page-intro muted">
-        Gaps between Radarr/Sonarr and Seerr. Clear stale Seerr records so those titles can be requested again, or add
-        library titles Seerr does not track yet. Titles Seerr has already deleted are listed separately: they need no
-        action because anyone can request them again.
+      <p className="page-intro">
+        Where Radarr/Sonarr and Seerr disagree.
       </p>
-      <div className="stats">
+      <div ref={statsMark} className="stats">
         <button className={`stat ${!kind ? "active" : ""}`} onClick={() => { setKind(""); setPage(1); }}>
-          <span className="muted">All gaps</span><b>{num(stats.count ?? total)}</b>
+          <span>All gaps</span><b>{num(stats.count ?? total)}</b>
         </button>
         <button className={`stat warn ${kind === "seerr_missing" ? "active" : ""}`} onClick={() => { setKind(kind === "seerr_missing" ? "" : "seerr_missing"); setPage(1); }}>
-          <span className="muted">Stale in Seerr</span><b>{num(staleCount)}</b>
+          <span>Stale in Seerr</span><b>{num(staleCount)}</b>
         </button>
         <button className={`stat ${kind === "no_seerr" ? "active" : ""}`} onClick={() => { setKind(kind === "no_seerr" ? "" : "no_seerr"); setPage(1); }}>
-          <span className="muted">Not in Seerr</span><b>{num(stats.no_seerr)}</b>
+          <span>Not in Seerr</span><b>{num(stats.no_seerr)}</b>
         </button>
-        <button className={`stat pending ${kind === "seerr_deleted" ? "active" : ""}`} onClick={() => { setKind(kind === "seerr_deleted" ? "" : "seerr_deleted"); setPage(1); }}>
-          <span className="muted">Deleted in Seerr</span><b>{num(stats.seerr_deleted)}</b>
+        <button className={`stat ${kind === "seerr_deleted" ? "active" : ""}`} onClick={() => { setKind(kind === "seerr_deleted" ? "" : "seerr_deleted"); setPage(1); }}>
+          <span>Deleted in Seerr</span><b>{num(stats.seerr_deleted)}</b>
         </button>
         {(stats.review ?? 0) > 0 || kind === "review" ? (
-          <button className={`stat stale ${kind === "review" ? "active" : ""}`} onClick={() => { setKind(kind === "review" ? "seerr_missing" : "review"); setPage(1); }}>
-            <span className="muted">Check matches</span><b>{num(stats.review)}</b>
+          <button className={`stat ${kind === "review" ? "active" : ""}`} onClick={() => { setKind(kind === "review" ? "seerr_missing" : "review"); setPage(1); }}>
+            <span>Check matches</span><b>{num(stats.review)}</b>
           </button>
         ) : null}
       </div>
       {kind === "review" ? (
-        <MatchReview items={reviews} busy={busy} error={error} onDecide={decide} />
+        <MatchReview items={reviews} busy={busy} error={error} rows={reviewRows} onDecide={decide} />
       ) : (<>
       <div className="filters">
         <ClearableField type="search" placeholder="Search unmatched titles" value={qInput} onValue={setQInput} enterKeyHint="search" />
-        <select value={kind} onChange={(e) => { setKind(e.target.value); setPage(1); }}>
+        <select aria-label="Gap" value={kind} onChange={(e) => { setKind(e.target.value); setPage(1); }}>
           <option value="">All gaps</option>
           <option value="seerr_missing">Stale in Seerr</option>
           <option value="no_seerr">Library not in Seerr</option>
           <option value="seerr_deleted">Deleted in Seerr</option>
         </select>
-        <select value={mediaType} onChange={(e) => { setMediaType(e.target.value); setPage(1); }}>
+        <select aria-label="Type" value={mediaType} onChange={(e) => { setMediaType(e.target.value); setPage(1); }}>
           <option value="">Movies & TV</option>
           <option value="movie">Movies</option>
           <option value="tv">TV</option>
@@ -1740,8 +2015,8 @@ function Unmatched({
           <button className="danger" type="button" onClick={() => setPending({ mode: "clear", all: true, ids: [] })}>Clear all stale Seerr</button>
         )}
       </div>
-      {error && <p className="error">{error}</p>}
-      <div className="table-wrap">
+      {error && <p className="error" role="alert">{error}</p>}
+      <div className={`table-wrap${loading && loaded ? " refreshing" : ""}`} aria-busy={loading}>
         <table>
           <thead>
             <tr>
@@ -1749,20 +2024,20 @@ function Unmatched({
                 <input
                   className="tick"
                   type="checkbox"
+                  aria-label="Select every title on this page"
                   checked={actionable.length > 0 && actionable.every((item) => selected.has(item.id))}
                   disabled={!actionable.length}
                   onChange={(e) => setSelected(e.target.checked ? new Set(actionable.map((item) => item.id)) : new Set())}
                 />
               </th>
               <th>Title</th>
-              <th>Where</th>
-              <th>Type</th>
+              <th className="col-where">Where</th>
               <th>Requested by</th>
-              <th>Why</th>
+              <th className="col-why">Why</th>
               <th></th>
             </tr>
           </thead>
-          <tbody>
+          <tbody ref={rows}>
             {items.map((item) => {
               const stale = item.kind === "seerr_missing";
               const missing = item.kind === "no_seerr";
@@ -1770,24 +2045,24 @@ function Unmatched({
               return (
                 <tr
                   key={item.id}
-                  className={`${pickable ? "unmatched-row clickable" : "info-row"} ${selected.has(item.id) ? "selected" : ""}`}
+                  data-id={item.id}
+                  className={`${pickable ? "clickable" : ""} ${selected.has(item.id) ? "selected" : ""}`}
                   onClick={(event) => {
                     if (!pickable || isInteractive(event)) return;
                     toggle(item.id);
                   }}
                 >
                   <td className="tick-cell" data-label="">
-                    <input className="tick" type="checkbox" disabled={!pickable} checked={selected.has(item.id)} onChange={() => toggle(item.id)} />
+                    <input className="tick" type="checkbox" aria-label={`Select ${item.title}`} disabled={!pickable} checked={selected.has(item.id)} onChange={() => toggle(item.id)} />
                   </td>
                   <td data-label="Title">
                     <strong>{item.title}</strong> {item.year ? <span className="muted">({item.year})</span> : null}
                     <div className="title-meta">
-                      <span className={`type-chip ${item.media_type}`}>{item.media_type === "tv" ? "TV" : "Movie"}</span>
+                      <span className="type-chip">{item.media_type === "tv" ? "TV" : "Movie"}</span>
                       <span className={`chip ${stateChip(item).tone}`}>{stateChip(item).label}</span>
                     </div>
                   </td>
                   <td className="capitalize col-where" data-label="Where"><span className="cell-value">{item.source}</span></td>
-                  <td className="col-type" data-label="Type"><span className="cell-value">{item.media_type === "tv" ? "TV" : "Movie"}</span></td>
                   <td className="col-requested" data-label="Requested by"><span className="cell-value"><Requester name={item.requested_by} at={item.requested_at} /></span></td>
                   <td className="muted col-why" data-label="Why"><span className="cell-value">{item.reason}</span></td>
                   <td className="col-links" data-label="Actions">
@@ -1811,18 +2086,29 @@ function Unmatched({
                 </tr>
               );
             })}
-            {!items.length && !loaded && <SkeletonRows columns={7} count={4} />}
+            {!items.length && !loaded && <SkeletonRows columns={6} count={4} />}
             {!items.length && loaded && (
               <tr>
-                <td colSpan={7} className="empty">
-                  {loading ? (
-                    <strong>Loading…</strong>
-                  ) : (
+                <td colSpan={6} className="empty">
                     <>
-                      <strong>Nothing to reconcile</strong>
-                      <span>Radarr, Sonarr, and Seerr agree on the current library.</span>
+                      {q || mediaType ? (
+                        <>
+                          <strong>No matches</strong>
+                          <span>{shownQ ? `Nothing ${kind ? "in this tab " : ""}matches “${shownQ}”.` : "Nothing of this type here."}</span>
+                          {q ? (
+                            <button type="button" className="ghost small-btn empty-action" onClick={() => { setQInput(""); setQ(""); setPage(1); }}>Clear search</button>
+                          ) : null}
+                          {kind || mediaType ? (
+                            <button type="button" className="ghost small-btn empty-action" onClick={() => { setKind(""); setMediaType(""); setPage(1); }}>Show all gaps</button>
+                          ) : null}
+                        </>
+                      ) : (
+                        <>
+                          <strong>Nothing to reconcile</strong>
+                          <span>Radarr, Sonarr, and Seerr agree on the current library.</span>
+                        </>
+                      )}
                     </>
-                  )}
                 </td>
               </tr>
             )}
@@ -1836,7 +2122,7 @@ function Unmatched({
             {showIgnored ? "Hide" : "Show"} {ignored.length} ignored
           </button>
           {showIgnored && (
-            <ul className="ignored-list">
+            <Fold><ul className="ignored-list">
               {ignored.map((item) => (
                 <li key={item.id}>
                   <span>{item.title}</span>
@@ -1844,7 +2130,7 @@ function Unmatched({
                   <button className="ghost" type="button" disabled={busy} onClick={() => unignore(item.id)}>Stop ignoring</button>
                 </li>
               ))}
-            </ul>
+            </ul></Fold>
           )}
         </div>
       )}
@@ -1854,7 +2140,7 @@ function Unmatched({
             {showDecisions ? "Hide" : "Show"} {decisions.length} checked match{decisions.length === 1 ? "" : "es"}
           </button>
           {showDecisions && (
-            <ul className="ignored-list">
+            <Fold><ul className="ignored-list">
               {decisions.map((item) => (
                 <li key={item.id}>
                   <span>
@@ -1865,7 +2151,7 @@ function Unmatched({
                   <button className="ghost" type="button" disabled={busy} onClick={() => undoDecision(item.id)}>Undo</button>
                 </li>
               ))}
-            </ul>
+            </ul></Fold>
           )}
         </div>
       )}
@@ -1879,9 +2165,8 @@ function Unmatched({
       </div>
       )}
       {selected.size > 0 && kind !== "review" && (
-        <div className="bulk">
+        <BulkBar>
           <strong>{selected.size} selected</strong>
-          <span className="muted">Clear stale Seerr media, or add library titles Seerr is missing</span>
           <div className="spacer" />
           {selectedMissing.length > 0 && (
             <button className="ghost" onClick={() => setPending({ mode: "add", all: false, ids: selectedMissing })}>
@@ -1894,42 +2179,49 @@ function Unmatched({
               Clear {selectedStale.length} in Seerr
             </button>
           )}
-        </div>
+        </BulkBar>
       )}
       {pending && (
-        <div className="modal-back" onClick={() => !busy && setPending(null)}>
-          <div className="modal" onClick={(e) => e.stopPropagation()}>
-            <h2>
-              {pending.mode === "add"
-                ? pending.all ? "Add all missing titles to Seerr" : "Add to Seerr"
-                : pending.all ? "Clear all stale Seerr records" : "Clear in Seerr"}
-            </h2>
+        <ConfirmDialog
+          title={pending.mode === "add"
+            ? pending.all ? "Add all missing titles to Seerr" : "Add to Seerr"
+            : pending.all ? "Clear all stale Seerr records" : "Clear in Seerr"}
+          action={pending.mode === "add" ? "Add to Seerr" : "Clear in Seerr"}
+          busyLabel={pending.mode === "add" ? "Adding…" : "Clearing…"}
+          busy={busy}
+          tone={pending.mode === "add" ? "primary" : "danger"}
+          onCancel={() => setPending(null)}
+          onConfirm={confirm}
+        >
             <p>
               {pending.mode === "add"
-                ? "This requests each title in Seerr so it tracks what Radarr and Sonarr already hold. Nothing is downloaded again."
-                : "This deletes the stale media records in Seerr so people can request them again. Radarr and Sonarr are not touched."}
+                ? "Requests each title in Seerr. Nothing is downloaded again."
+                : "Removes the records from Seerr so the titles can be requested again."}
             </p>
-            <ul>
-              {(pending.all
-                ? pending.mode === "add" ? missingItems : staleItems
-                : items.filter((item) => pending.ids.includes(item.id))
-              ).slice(0, 8).map((item) => <li key={item.id}>{item.title}</li>)}
-              {pending.all && pending.mode === "add" && missingCount > missingItems.length && (
-                <li>…and {missingCount - missingItems.length} more</li>
-              )}
-              {pending.all && pending.mode === "clear" && staleCount > staleItems.length && (
-                <li>…and {staleCount - staleItems.length} more</li>
-              )}
-              {!pending.all && pending.ids.length > 8 && <li>…and {pending.ids.length - 8} more</li>}
-            </ul>
-            <div className="modal-actions">
-              <button className="ghost" disabled={busy} onClick={() => setPending(null)}>Cancel</button>
-              <button className={pending.mode === "add" ? "primary" : "danger"} disabled={busy} onClick={confirm}>
-                {busy ? (pending.mode === "add" ? "Adding…" : "Clearing…") : "Confirm"}
-              </button>
-            </div>
-          </div>
-        </div>
+            {/* "All" acts on every row, so a searched or filtered table is no preview of it. */}
+            {pending.all && (q || mediaType || (kind && kind !== (pending.mode === "add" ? "no_seerr" : "seerr_missing"))) ? (
+              <p>
+                <strong>Your search and filters do not narrow this.</strong>{" "}
+                {pending.mode === "add"
+                  ? `It adds every title that is not in Seerr (${num(missingCount)}), except any without a TMDB ID.`
+                  : `It clears every stale Seerr record (${num(staleCount)}).`}
+              </p>
+            ) : (
+              <ul>
+                {(pending.all
+                  ? pending.mode === "add" ? missingItems : staleItems
+                  : items.filter((item) => pending.ids.includes(item.id))
+                ).slice(0, 8).map((item) => <li key={item.id}>{item.title}</li>)}
+                {pending.all && pending.mode === "add" && missingCount > missingItems.length && (
+                  <li>…and {missingCount - missingItems.length} more</li>
+                )}
+                {pending.all && pending.mode === "clear" && staleCount > staleItems.length && (
+                  <li>…and {staleCount - staleItems.length} more</li>
+                )}
+                {!pending.all && pending.ids.length > 8 && <li>…and {pending.ids.length - 8} more</li>}
+              </ul>
+            )}
+        </ConfirmDialog>
       )}
     </div>
   );
@@ -2036,6 +2328,8 @@ function Logs({ sync }: { sync: SyncStatus }) {
   const [levels, setLevels] = useState({ info: 0, warn: 0, error: 0 });
   const [open, setOpen] = useState<Set<number>>(new Set());
   const [loading, setLoading] = useState(true);
+  const begin = useLatest();
+  const statsMark = useSlidingMark<HTMLDivElement>(level);
 
   useEffect(() => {
     const timer = window.setTimeout(() => setQ(qInput), 250);
@@ -2044,13 +2338,21 @@ function Logs({ sync }: { sync: SyncStatus }) {
 
   const load = useCallback(
     async (nextPage: number) => {
-      const data = await api.logs({
-        q,
-        category,
-        level,
-        page: String(nextPage),
-        page_size: "80",
-      });
+      const isCurrent = begin();
+      let data;
+      try {
+        data = await api.logs({
+          q,
+          category,
+          level,
+          page: String(nextPage),
+          page_size: "80",
+        });
+      } catch (err) {
+        if (!isCurrent()) return;
+        throw err;
+      }
+      if (!isCurrent()) return;
       setItems(data.items);
       setPages(data.pages || 1);
       setTotal(data.total || 0);
@@ -2058,7 +2360,7 @@ function Logs({ sync }: { sync: SyncStatus }) {
       if (data.levels) setLevels(data.levels);
       setLoading(false);
     },
-    [q, category, level],
+    [q, category, level, begin],
   );
 
   useEffect(() => {
@@ -2069,7 +2371,13 @@ function Logs({ sync }: { sync: SyncStatus }) {
   // Follow a running sync live; the log is the only place its steps are recorded.
   useEffect(() => {
     if (sync.status !== "running" || page !== 1) return;
-    const timer = setInterval(() => load(1).catch(() => undefined), 1500);
+    // One poll at a time: a server slower than the interval would otherwise have every answer superseded.
+    let polling = false;
+    const timer = setInterval(() => {
+      if (polling) return;
+      polling = true;
+      load(1).catch(() => undefined).finally(() => { polling = false; });
+    }, 1500);
     return () => clearInterval(timer);
   }, [sync.status, page, load]);
 
@@ -2090,20 +2398,17 @@ function Logs({ sync }: { sync: SyncStatus }) {
   let lastDay = "";
 
   return (
-    <div className="page">
+    <div className={`page${loading && !items.length ? " is-loading" : ""}`}>
       <h2>Logs</h2>
-      <p className="page-intro muted">
-        Every sync step, match, and deletion, newest first. Open an entry to see the numbers behind it.
-      </p>
-      <div className="stats">
-        <button className={`stat info ${!level ? "active" : ""}`} onClick={() => pickLevel("")}>
-          <span className="muted">All entries</span><b>{num(levels.info + levels.warn + levels.error)}</b>
+      <div ref={statsMark} className="stats">
+        <button className={`stat ${!level ? "active" : ""}`} onClick={() => pickLevel("")}>
+          <span>All entries</span><b>{num(levels.info + levels.warn + levels.error)}</b>
         </button>
-        <button className={`stat stale ${level === "warn" ? "active" : ""}`} onClick={() => pickLevel("warn")}>
-          <span className="muted">Warnings</span><b>{num(levels.warn)}</b>
+        <button className={`stat ${level === "warn" ? "active" : ""}`} onClick={() => pickLevel("warn")}>
+          <span>Warnings</span><b>{num(levels.warn)}</b>
         </button>
         <button className={`stat warn ${level === "error" ? "active" : ""}`} onClick={() => pickLevel("error")}>
-          <span className="muted">Errors</span><b>{num(levels.error)}</b>
+          <span>Errors</span><b>{num(levels.error)}</b>
         </button>
       </div>
       <div className="filters">
@@ -2125,7 +2430,7 @@ function Logs({ sync }: { sync: SyncStatus }) {
         <button className="ghost" type="button" onClick={() => load(page).catch(() => undefined)}>Refresh</button>
         <span className="muted">{num(total)} shown</span>
       </div>
-      <div className="log-list">
+      <div className={`log-list${loading && items.length ? " refreshing" : ""}`} aria-busy={loading}>
         {items.map((item) => {
           const heading = dayHeading(item.created_at);
           const showHeading = heading !== lastDay;
@@ -2136,38 +2441,35 @@ function Logs({ sync }: { sync: SyncStatus }) {
             <div key={item.id}>
               {showHeading && <div className="log-day">{heading}</div>}
               <div className={`log-row ${item.level || "info"} ${expanded ? "open" : ""}`}>
-                <div className="log-accent" aria-hidden="true" />
-                <div className="log-content">
-                  <div className="log-topline">
-                    <span className={`log-level ${item.level || "info"}`}>
-                      {LOG_LEVEL_LABEL[item.level] || item.level || "Info"}
-                    </span>
-                    <time className="log-time" dateTime={new Date(item.created_at * 1000).toISOString()} title={new Date(item.created_at * 1000).toLocaleString()}>
-                      {clockTime(item.created_at)}
-                    </time>
-                    <span className="log-ago">{when(item.created_at)}</span>
-                    {hasDetail ? (
-                      <button
-                        className="log-toggle"
-                        type="button"
-                        aria-expanded={expanded}
-                        aria-label={expanded ? "Hide details" : "Show details"}
-                        onClick={() => toggle(item.id)}
-                      >
-                        {expanded ? "Less" : "Details"}
-                      </button>
-                    ) : null}
-                  </div>
-                  <div className="log-message">{item.message || "Untitled entry"}</div>
-                  {(item.category || item.action || item.actor) ? (
-                    <div className="log-meta">
-                      {item.category ? <span className={`log-tag category-${item.category}`}>{item.category}</span> : null}
-                      {item.action ? <span className="log-tag subtle">{item.action.replace(/[-_]/g, " ")}</span> : null}
-                      {item.actor ? <span className="log-actor">by {item.actor}</span> : null}
-                    </div>
-                  ) : null}
-                  {hasDetail && expanded ? <LogDetail detail={item.detail} /> : null}
+                <div className="log-when">
+                  <time className="log-time" dateTime={new Date(item.created_at * 1000).toISOString()} title={new Date(item.created_at * 1000).toLocaleString()}>
+                    {clockTime(item.created_at)}
+                  </time>
+                  <span className="log-ago">{when(item.created_at)}</span>
+                  <span className={`log-level ${item.level || "info"}`}>
+                    {LOG_LEVEL_LABEL[item.level] || item.level || "Info"}
+                  </span>
                 </div>
+                {hasDetail ? (
+                  <button
+                    className="log-toggle"
+                    type="button"
+                    aria-expanded={expanded}
+                    aria-label={expanded ? "Hide details" : "Show details"}
+                    onClick={() => toggle(item.id)}
+                  >
+                    {expanded ? "Less" : "Details"}
+                  </button>
+                ) : null}
+                <div className="log-message">{item.message || "Untitled entry"}</div>
+                {(item.category || item.action || item.actor) ? (
+                  <div className="log-meta">
+                    {item.category ? <span>{item.category}</span> : null}
+                    {item.action ? <span>{item.action.replace(/[-_]/g, " ")}</span> : null}
+                    {item.actor ? <span>by {item.actor}</span> : null}
+                  </div>
+                ) : null}
+                {hasDetail && expanded ? <Fold className="log-fold"><LogDetail detail={item.detail} /></Fold> : null}
               </div>
             </div>
           );
@@ -2175,7 +2477,12 @@ function Logs({ sync }: { sync: SyncStatus }) {
         {!items.length && (
           <div className="empty log-empty">
             <strong>{loading ? "Loading logs…" : "Nothing logged yet"}</strong>
-            {!loading && <span>{q || category || level ? "No entries match these filters." : "Run a sync and the steps will show up here."}</span>}
+            {!loading && <span>{q || category || level ? "No entries match these filters." : "Run a sync to fill this."}</span>}
+            {!loading && (q || category || level) ? (
+              <button type="button" className="ghost small-btn empty-action" onClick={() => { setQInput(""); setQ(""); setCategory(""); setLevel(""); setPage(1); }}>
+                Clear search and filters
+              </button>
+            ) : null}
           </div>
         )}
       </div>
@@ -2202,36 +2509,39 @@ function Users({
   const [onlyUnmatched, setOnlyUnmatched] = useState(false);
   const [items, setItems] = useState<Person[]>([]);
   const [stats, setStats] = useState<Record<string, number>>({});
+  const { loaded, markLoaded } = useFirstLoad();
 
   useEffect(() => {
     const timer = window.setTimeout(() => setQ(qInput), 200);
     return () => window.clearTimeout(timer);
   }, [qInput]);
 
+  const begin = useLatest();
   useEffect(() => {
+    const isCurrent = begin();
     api.users({ q, sort }).then((data) => {
+      if (!isCurrent()) return;
       setItems(data.items);
       setStats(data.stats);
-    }).catch(() => undefined);
-  }, [q, sort]);
+    }).catch(() => undefined).finally(markLoaded);
+  }, [q, sort, begin, markLoaded]);
 
   const visible = onlyUnmatched ? items.filter((person) => !person.matched) : items;
 
   return (
-    <div className="page">
+    <div className={`page${loaded ? "" : " is-loading"}`}>
       <h2>Users</h2>
-      <p className="page-intro muted">Seerr requesters and Tautulli/Tracearr/Jellystat watchers are matched across connected services when possible.</p>
       <div className="stats">
-        <div className="stat static"><span className="muted">People</span><b>{num(stats.users)}</b></div>
-        <div className="stat static"><span className="muted">Requests in library</span><b>{num(stats.requests)}</b></div>
-        <div className="stat static"><span className="muted">Plays</span><b>{num(stats.plays)}</b></div>
+        <div className="stat static"><span>People</span><b>{num(stats.users)}</b></div>
+        <div className="stat static"><span>Requests in library</span><b>{num(stats.requests)}</b></div>
+        <div className="stat static"><span>Plays</span><b>{num(stats.plays)}</b></div>
         <button className={`stat warn ${onlyUnmatched ? "active" : ""}`} onClick={() => setOnlyUnmatched((current) => !current)}>
-          <span className="muted">Unmatched</span><b>{num(stats.unmatched)}</b>
+          <span>Unmatched</span><b>{num(stats.unmatched)}</b>
         </button>
       </div>
       <div className="filters">
         <ClearableField type="search" placeholder="Search name, username, email" value={qInput} onValue={setQInput} enterKeyHint="search" />
-        <select value={sort} onChange={(e) => setSort(e.target.value)}>
+        <select aria-label="Sort by" value={sort} onChange={(e) => setSort(e.target.value)}>
           <option value="requests">Most requests</option>
           <option value="library">Most library items</option>
           <option value="plays">Most plays</option>
@@ -2254,7 +2564,7 @@ function Users({
           </thead>
           <tbody>
             {visible.map((person) => (
-              <tr key={person.canonical} className={person.matched ? "" : "unmatched-row"}>
+              <tr key={person.canonical}>
                 <td data-label="User">
                   <strong>{person.display_name}</strong>
                   <div className="muted">
@@ -2276,15 +2586,24 @@ function Users({
                 </td>
               </tr>
             ))}
-            {!visible.length && (
+            {!loaded && <SkeletonRows columns={7} count={4} plain />}
+            {loaded && !visible.length && (
               <tr>
                 <td colSpan={7} className="empty">
-                  <strong>{onlyUnmatched ? "Everyone is matched" : "No users yet"}</strong>
+                  <strong>{q ? "No matches" : onlyUnmatched ? "Everyone is matched" : "No users yet"}</strong>
                   <span>
-                    {onlyUnmatched
-                      ? "Every listed person matched across connected services."
-                      : "Run a sync to pull people from Seerr, Tautulli, Tracearr, and Jellystat."}
+                    {q
+                      ? `No ${onlyUnmatched ? "unmatched " : ""}user matches “${q}”.`
+                      : onlyUnmatched
+                        ? "Everyone is matched."
+                        : "Run a sync to load users."}
                   </span>
+                  {q ? (
+                    <button type="button" className="ghost small-btn empty-action" onClick={() => { setQInput(""); setQ(""); }}>Clear search</button>
+                  ) : null}
+                  {onlyUnmatched && items.length > 0 ? (
+                    <button type="button" className="ghost small-btn empty-action" onClick={() => setOnlyUnmatched(false)}>Show everyone</button>
+                  ) : null}
                 </td>
               </tr>
             )}
@@ -2302,18 +2621,42 @@ function Whitelist({ onOpenLibrary }: { onOpenLibrary: (q: string) => void }) {
   const [matchType, setMatchType] = useState("title");
   const [mediaType, setMediaType] = useState("any");
   const [open, setOpen] = useState<Set<number>>(new Set());
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const { loaded, markLoaded } = useFirstLoad();
+  const list = useRef<HTMLDivElement>(null);
 
   async function load() {
-    setItems((await api.whitelist()).items);
+    const next = (await api.whitelist()).items;
+    await swapRows(list.current, () => { setItems(next); markLoaded(); }, new Set(next.map((item) => item.id)));
   }
-  useEffect(() => { load().catch(() => undefined); }, []);
+  useEffect(() => {
+    load().catch((err) => {
+      setError(err instanceof Error ? err.message : "Could not load the whitelist");
+      markLoaded();
+    });
+  }, []);
+
+  async function change(action: () => Promise<unknown>) {
+    setBusy(true);
+    setError("");
+    try {
+      await action();
+      await load();
+      return true;
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not change the whitelist");
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  }
 
   async function add(event: FormEvent) {
     event.preventDefault();
-    await api.addWhitelist({ pattern, note, match_type: matchType, media_type: mediaType, tmdb_id: matchType === "id" ? Number(pattern) : 0 });
+    if (!await change(() => api.addWhitelist({ pattern, note, match_type: matchType, media_type: mediaType, tmdb_id: matchType === "id" ? Number(pattern) : 0 }))) return;
     setPattern("");
     setNote("");
-    await load();
   }
 
   function toggle(id: number) {
@@ -2342,15 +2685,15 @@ function Whitelist({ onOpenLibrary }: { onOpenLibrary: (q: string) => void }) {
   return (
     <div className="page">
       <h2>Whitelist</h2>
-      <p className="page-intro muted">
-        Title matches are case-insensitive substrings. “Stargate” or “Back to the Future” protects the franchise. You can also whitelist a title straight from the library list.
+      <p className="page-intro">
+        A title rule protects every title containing it.
       </p>
       <form className="filters whitelist-form" onSubmit={add}>
-        <select value={matchType} onChange={(e) => setMatchType(e.target.value)}>
+        <select aria-label="Match by" value={matchType} onChange={(e) => setMatchType(e.target.value)}>
           <option value="title">Title contains</option>
           <option value="id">TMDB id</option>
         </select>
-        <select value={mediaType} onChange={(e) => setMediaType(e.target.value)}>
+        <select aria-label="Type" value={mediaType} onChange={(e) => setMediaType(e.target.value)}>
           <option value="any">Any type</option>
           <option value="movie">Movie</option>
           <option value="tv">TV</option>
@@ -2363,16 +2706,17 @@ function Whitelist({ onOpenLibrary }: { onOpenLibrary: (q: string) => void }) {
           aria-label="Pattern"
         />
         <ClearableField value={note} onValue={setNote} placeholder="Why keep it?" aria-label="Note" />
-        <button className="primary" type="submit">Protect</button>
+        <button className="primary" type="submit" disabled={busy}>Protect</button>
       </form>
-      <div className="list">
+      {error && <p className="error" role="alert">{error}</p>}
+      <div className="list" ref={list} aria-busy={!loaded}>
         {items.map((item) => {
           const matches = item.matches || [];
           const count = item.match_count ?? matches.length;
           const expanded = open.has(item.id);
           const preview = matches.slice(0, expanded ? matches.length : 4);
           return (
-            <div className="list-item whitelist-item" key={item.id}>
+            <div className="list-item whitelist-item" key={item.id} data-id={item.id}>
               <div className="whitelist-main">
                 <div className="whitelist-head">
                   <strong>{ruleLabel(item)}</strong>
@@ -2413,11 +2757,12 @@ function Whitelist({ onOpenLibrary }: { onOpenLibrary: (q: string) => void }) {
                   <div className="muted whitelist-empty">No library titles match this rule yet.</div>
                 )}
               </div>
-              <button className="ghost" onClick={async () => { await api.removeWhitelist(item.id); await load(); }}>Remove</button>
+              <button className="ghost" type="button" disabled={busy} aria-label={`Remove rule ${ruleLabel(item)}`} onClick={() => change(() => api.removeWhitelist(item.id))}>Remove</button>
             </div>
           );
         })}
-        {!items.length && <p className="muted">Nothing protected yet.</p>}
+        {!loaded && <div className="list-item"><span className="sk sk-line" /></div>}
+        {loaded && !error && !items.length && <p className="muted">Nothing protected yet.</p>}
       </div>
     </div>
   );
@@ -2456,7 +2801,7 @@ function SettingSwitch({
   checked: boolean;
   onChange: (next: boolean) => void;
   title: string;
-  copy: ReactNode;
+  copy?: ReactNode;
   disabled?: boolean;
   children?: ReactNode;
 }) {
@@ -2469,10 +2814,10 @@ function SettingSwitch({
         </span>
         <span className="option-copy">
           <strong>{title}</strong>
-          <span className="muted">{copy}</span>
+          {copy ? <span className="muted">{copy}</span> : null}
         </span>
       </label>
-      {checked && children ? <div className="option-body">{children}</div> : null}
+      {checked && children ? <Fold><div className="option-body">{children}</div></Fold> : null}
     </div>
   );
 }
@@ -2485,7 +2830,6 @@ function Settings() {
   const [values, setValues] = useState<Record<string, string>>({});
   const [flags, setFlags] = useState<Record<string, boolean>>({});
   const [username, setUsername] = useState("");
-  const [savedUsername, setSavedUsername] = useState("");
   const [password, setPassword] = useState("");
   const [currentPassword, setCurrentPassword] = useState("");
   const [usernameLocked, setUsernameLocked] = useState(false);
@@ -2523,7 +2867,6 @@ function Settings() {
   const groups = [
     {
       title: "Watch history",
-      copy: "Tautulli covers Plex. Tracearr covers Jellyfin, Plex, or Emby. Jellystat covers Jellyfin. Enable any mix; Cleanarr dedupes overlapping plays.",
       fields: [
         ["tautulli_url", "Tautulli URL"],
         ["tautulli_api_key", "Tautulli API key"],
@@ -2535,7 +2878,6 @@ function Settings() {
     },
     {
       title: "Library",
-      copy: "Used to list titles, sizes, ratings, and delete files from disk. Optional second Radarr for a 4K library.",
       fields: [
         ["radarr_url", "Radarr URL"],
         ["radarr_api_key", "Radarr API key"],
@@ -2547,7 +2889,6 @@ function Settings() {
     },
     {
       title: "Requests",
-      copy: "Seerr / Jellyseerr / Overseerr supplies who requested a title and handles blacklist.",
       fields: [
         ["seerr_url", "Seerr URL"],
         ["seerr_api_key", "Seerr API key"],
@@ -2555,7 +2896,7 @@ function Settings() {
     },
     {
       title: "Public links",
-      copy: "Optional. If the apps are reached by a different hostname in the browser, set those here.",
+      copy: "For when your browser uses a different address.",
       fields: [
         ["seerr_external_url", "Seerr public URL"],
         ["radarr_external_url", "Radarr public URL"],
@@ -2579,7 +2920,6 @@ function Settings() {
     setValues(next);
     setFlags(nextFlags);
     setUsername(data.username);
-    setSavedUsername(data.username);
     setUsernameLocked(data.username_locked);
     setHideSettings(Boolean(data.hide_settings));
     setEnvFile(Boolean(data.env_file));
@@ -2659,14 +2999,12 @@ function Settings() {
       }
     }
     try {
-      const changingLogin = Boolean(
-        !hideSettings && !usernameLocked && (password || username !== savedUsername),
-      );
       await api.saveSettings({
         values: outgoing,
         username: hideSettings || usernameLocked ? null : username,
         password: hideSettings || usernameLocked ? null : password || null,
-        current_password: changingLogin ? currentPassword || null : null,
+        // The server only checks it for login and single sign-on changes.
+        current_password: currentPassword || null,
       });
       setPassword("");
       setCurrentPassword("");
@@ -2717,7 +3055,7 @@ function Settings() {
   }
 
   async function clearCache() {
-    if (!window.confirm("Clear cached posters? They will be re-downloaded on the next sync or when a poster is viewed.")) return;
+    if (!window.confirm("Clear cached posters? They download again when needed.")) return;
     setBusy("cache");
     setError("");
     try {
@@ -2732,7 +3070,7 @@ function Settings() {
   }
 
   async function clearLibrary() {
-    if (!window.confirm("Clear the synced library, users, unmatched titles, and poster cache? Whitelist, login, and settings are kept. Run Sync now afterwards.")) return;
+    if (!window.confirm("Clear the synced library, users, unmatched titles and posters? Whitelist, login and settings are kept.")) return;
     setBusy("library");
     setError("");
     try {
@@ -2770,7 +3108,7 @@ function Settings() {
 
   async function restoreBackup(file: File | null) {
     if (!file) return;
-    if (!window.confirm("Restore this configuration backup? This fully replaces writable connections, schedule, whitelist, ignored unmatched, and match decisions with the file. Login stays unchanged. Env-locked values are skipped.")) return;
+    if (!window.confirm("Restore this backup? It replaces your connections, schedule, whitelist and match decisions. Login is unchanged.")) return;
     setBusy("restore");
     setError("");
     setMessage("");
@@ -2864,11 +3202,6 @@ function Settings() {
       <div className="page-head">
         <div>
           <h2>Settings</h2>
-          <p className="page-intro muted">
-            {hideSettings
-              ? "Schedule and automatic delete stay editable here. Connections and login are managed outside the UI."
-              : "Environment and .env values always win over saved settings. Saved API keys are never shown again."}
-          </p>
         </div>
         <a className="ghost link-button repo-link" href={GITHUB_REPO} target="_blank" rel="noreferrer" title="Cleanarr on GitHub">
           <GithubIcon /> <span>GitHub</span>
@@ -2876,7 +3209,7 @@ function Settings() {
       </div>
       {hideSettings && (
         <p className="warn-banner" role="status">
-          Service URLs, API keys, and login are hidden because <code>CLEANARR_HIDE_SETTINGS=1</code> is set.
+          Connections and login are hidden by <code>CLEANARR_HIDE_SETTINGS=1</code>.
           Edit <code>.env</code> and restart to change them.
         </p>
       )}
@@ -2886,11 +3219,11 @@ function Settings() {
           {hideSettings ? " in your .env file (CLEANARR_PASSWORD) and restart." : " under Account below."}
         </p>
       )}
-      {error && <p className="error">{error}</p>}
+      {error && <p className="error" role="alert">{error}</p>}
       {message && !savedFlash && <p className="ok-message settings-message">{message}</p>}
 
       {visibleServices.length > 0 && (
-        <SettingsBlock title="Connections" copy="Check Cleanarr can reach each configured service.">
+        <SettingsBlock title="Connections">
           <div className="card-head">
             <div className="conn-summary">
               <span className="conn-count">{visibleServices.length} service{visibleServices.length === 1 ? "" : "s"}</span>
@@ -2923,12 +3256,11 @@ function Settings() {
       )}
 
       <form onSubmit={save} className="settings-form">
-        <SettingsBlock title="Schedule" copy="Runs while Cleanarr is up. Sync now never deletes anything.">
+        <SettingsBlock title="Schedule">
           <SettingSwitch
             checked={scheduleEnabled}
             onChange={setScheduleEnabled}
             title="Automatic sync"
-            copy="Refresh the library on a timer."
           >
             <label className="inline-field">
               <span>Every</span>
@@ -2949,8 +3281,8 @@ function Settings() {
             disabled={!scheduleEnabled}
             title="Automatic delete"
             copy={scheduleEnabled
-              ? "After each scheduled sync, remove stale titles from disk. Whitelisted titles are always kept."
-              : "Needs automatic sync. Deletes only ever run after a scheduled sync."}
+              ? "Deletes stale files after each scheduled sync. Whitelisted titles are kept."
+              : "Needs automatic sync."}
           >
             <label className="inline-field">
               <span>Unwatched for</span>
@@ -2971,13 +3303,13 @@ function Settings() {
               </select>
             </label>
             <p className="option-note">
-              A run is skipped if watch history looks untrustworthy: no source, a failed source, or zero plays.
+              Skipped if watch history is missing or incomplete.
             </p>
           </SettingSwitch>
         </SettingsBlock>
 
         {serviceGroups.map((group) => (
-          <SettingsBlock title={group.title} copy={group.copy} key={group.title}>
+          <SettingsBlock title={group.title} key={group.title}>
             <div className="form-grid">{group.fields.map(([key, label]) => field(key, label))}</div>
           </SettingsBlock>
         ))}
@@ -2990,7 +3322,7 @@ function Settings() {
           </SettingsBlock>
         )}
         {!hideSettings && (
-          <SettingsBlock title="Account" copy="The login for this Cleanarr instance. Changing username or password needs the current password.">
+          <SettingsBlock title="Account">
             <div className="form-grid">
               <label>
                 Username {usernameLocked && <span className="lock">env</span>}
@@ -3002,7 +3334,7 @@ function Settings() {
               </label>
               <label>
                 Current password
-                <input type="password" value={currentPassword} disabled={usernameLocked} autoComplete="current-password" onChange={(e) => setCurrentPassword(e.target.value)} placeholder="Required to change login" />
+                <input type="password" value={currentPassword} autoComplete="current-password" onChange={(e) => setCurrentPassword(e.target.value)} placeholder="Needed for login or SSO changes" />
               </label>
             </div>
           </SettingsBlock>
@@ -3010,7 +3342,7 @@ function Settings() {
         {!hideSettings && (
           <SettingsBlock
             title="Single sign-on"
-            copy="Sign in with Pocket ID or any OpenID Connect provider. Changing these signs out anyone who came in through single sign-on."
+            copy="Any OpenID Connect provider. Changes need your current password and end SSO sessions."
           >
             <div className="form-grid">
               {field("oidc_issuer", "Issuer URL", { placeholder: "https://id.example.com" })}
@@ -3018,10 +3350,10 @@ function Settings() {
               {field("oidc_client_secret", "Client secret", { placeholder: "Leave blank for a public client" })}
               {field("oidc_button_label", "Button label", { type: "text", placeholder: "Pocket ID" })}
               {field("oidc_allowed_groups", "Allowed groups", { type: "text", placeholder: "Anyone the provider lets in" })}
-              {field("oidc_allowed_users", "Allowed users", { type: "text", placeholder: "Usernames or emails" })}
+              {field("oidc_allowed_users", "Allowed users", { type: "text", placeholder: "Usernames or emails, comma separated" })}
             </div>
             <div className="callback-field">
-              <span>Callback URL <span className="muted">add this to the client in Pocket ID</span></span>
+              <span>Callback URL</span>
               <div className="copy-row">
                 <code className="callback-url">{sso.callback_url}</code>
                 <button
@@ -3040,17 +3372,16 @@ function Settings() {
             </div>
             {sso.enabled && !flags.oidc_allowed_groups_set && !flags.oidc_allowed_users_set && (
               <p className="warn-banner sso-open" role="status">
-                Anyone who can sign in to this client at the provider gets full access to Cleanarr. Limit the client to a group
-                there, or fill in Allowed groups or Allowed users.
+                Everyone your provider lets in gets full access. Set allowed groups or users to limit it.
               </p>
             )}
             <p className="option-note">
               {sso.enabled ? <span className="chip ok">On</span> : <span className="chip">Off</span>}{" "}
               {sso.enabled
                 ? sso.password_login
-                  ? "Password sign-in still works. Set CLEANARR_DISABLE_PASSWORD_LOGIN=1 to turn it off."
-                  : "Password sign-in is off (CLEANARR_DISABLE_PASSWORD_LOGIN)."
-                : "Needs an issuer URL and a client ID. Separate groups or users with commas."}
+                  ? "Password sign-in still works."
+                  : "Password sign-in is off."
+                : "Needs an issuer URL and a client ID."}
             </p>
           </SettingsBlock>
         )}
@@ -3070,19 +3401,17 @@ function Settings() {
 
       <SettingsBlock
         title="Backup & restore"
-        copy="Download a JSON file with connections, schedule, whitelist, and match decisions. Restoring replaces those with the file (no leftovers). Login and the synced library are not included. Treat the file as a secret."
+        copy="Connections, schedule, whitelist and match decisions. The file holds API keys, so keep it private."
       >
         {(hideSettings || envFile || lockedKeys.length > 0) && (
           <p className="warn-banner" role="status">
             {hideSettings ? (
               <>
-                Because <code>CLEANARR_HIDE_SETTINGS=1</code> is set, service URLs and API keys are omitted from the backup.
-                Keep your <code>.env</code> separately for a full restore.
+                Service URLs and API keys are not in the backup. Keep your <code>.env</code> too.
               </>
             ) : (
               <>
-                Values set in <code>.env</code> (or the environment) always win and are omitted from the backup — including API keys and service URLs.
-                Keep your <code>.env</code> file separately; the download still covers schedule, whitelist, and match decisions saved in Cleanarr.
+                Values set in <code>.env</code> are not in the backup. Keep that file too.
               </>
             )}
           </p>
@@ -3104,7 +3433,7 @@ function Settings() {
         </div>
       </SettingsBlock>
 
-      <SettingsBlock title="Maintenance" copy="Clearing the library removes synced titles, users, and unmatched rows. Whitelist, login, and connections stay.">
+      <SettingsBlock title="Maintenance">
         <dl className="maintenance-list">
           <div><dt>Synced titles</dt><dd>{num(maintenance.library_count)}</dd></div>
           <div><dt>Users</dt><dd>{num(maintenance.people_count)}</dd></div>
