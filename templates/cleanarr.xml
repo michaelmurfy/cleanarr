@@ -17,6 +17,10 @@
   <ExtraSearchTerms>radarr sonarr seerr overseerr jellyseerr tautulli jellyfin plex emby tracearr jellystat disk cleanup unwatched</ExtraSearchTerms>
   <Requires>A Radarr or Sonarr library, plus Tautulli, Tracearr, or Jellystat for watch history. Seerr is optional.</Requires>
   <Changes><![CDATA[
+## 2027.0101.2
+- Merge pull request #64 from michaelmurfy/dependabot/pip/backend/fastapi-0.169.1 (0b4864b)
+- Bump fastapi from 0.168.3 to 0.169.1 in /backend (2060d24)
+
 ## 2027.0101.1
 - Merge pull request #63 from michaelmurfy/dependabot/npm_and_yarn/frontend/vite-8.4.6 (8a0a468)
 - Bump vite from 8.4.4 to 8.4.6 in /frontend (e3f857a)
