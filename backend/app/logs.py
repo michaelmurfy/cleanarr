@@ -57,10 +57,14 @@ def list_logs(
     if category:
         where.append("category = ?")
         params.append(category)
-    if q:
-        where.append("(message LIKE ? OR action LIKE ? OR actor LIKE ? OR detail LIKE ?)")
-        needle = f"%{q}%"
-        params.extend([needle, needle, needle, needle])
+    # Every word has to appear, in any order. Capped so a pasted essay cannot
+    # exceed SQLite's expression depth.
+    for word in q.split()[:10]:
+        where.append(
+            "(" + " OR ".join(f"{column} LIKE ? ESCAPE '!'" for column in ("message", "action", "actor", "detail")) + ")"
+        )
+        literal = word.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+        params.extend([f"%{literal}%"] * 4)
     level_where = list(where)
     level_params = list(params)
     if level:

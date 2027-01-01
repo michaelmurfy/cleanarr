@@ -13,6 +13,7 @@ from .identity import UserDirectory, _clean
 from .actions import Whitelist, delete_item, is_protected, is_stale_unwatched
 from .logs import add_log
 from .match import CatalogIndex, MatchHit, parse_year, year_from_title
+from .security import redact
 from .services.arr import movie_availability, pick_rating, poster_from, series_availability
 from .services.clients import jellystat, radarr, radarr_4k, seerr, sonarr, tautulli, tracearr
 from .services.jellystat import play_title
@@ -736,7 +737,7 @@ def _run_sync(auto_delete: bool = False) -> None:
                         bucket["media_type"],
                         title,
                         bucket.get("year"),
-                        reason="Deleted in Seerr, so it can be requested again",
+                        reason="Deleted in Seerr",
                         plays=max(1, len(bucket.get("requests") or [])),
                         tmdb_id=bucket.get("tmdb_id") or 0,
                         tvdb_id=bucket.get("tvdb_id") or 0,
@@ -759,13 +760,13 @@ def _run_sync(auto_delete: bool = False) -> None:
                 orphan_service = bool(bucket.get("service_link")) and not bucket.get("available")
                 if claimed and orphan_service:
                     state = "orphan"
-                    reason = "Seerr still points at a Radarr/Sonarr entry that no longer exists"
+                    reason = "Radarr/Sonarr entry is gone"
                 elif claimed:
                     state = "available"
-                    reason = "Seerr still lists this as available, but it is not in Radarr/Sonarr"
+                    reason = "Available in Seerr, missing from Radarr/Sonarr"
                 else:
                     state = "requested"
-                    reason = "Requested in Seerr, but it never arrived in the library"
+                    reason = "Requested, never downloaded"
                 note_unmatched(
                     "seerr",
                     bucket["media_type"],
@@ -804,9 +805,9 @@ def _run_sync(auto_delete: bool = False) -> None:
                     title,
                     item.get("year"),
                     reason=(
-                        "In the library, but not matched to Seerr"
+                        "Not in Seerr"
                         if item.get("tmdb_id")
-                        else "In the library, but Seerr cannot track it: no TMDB id"
+                        else "No TMDB id, so Seerr cannot track it"
                     ),
                     tmdb_id=item.get("tmdb_id") or 0,
                     tvdb_id=item.get("tvdb_id") or 0,
@@ -1053,6 +1054,9 @@ def _run_sync(auto_delete: bool = False) -> None:
             except Exception as exc:
                 history_health["degraded"].append("jellystat")
                 add_log(f"Jellystat: could not map the library: {exc}", level="warn", category="sync", action="jellystat")
+            if error := getattr(client, "library_error", None):
+                history_health["degraded"].append("jellystat")
+                add_log(f"Jellystat: could not load every library: {error}", level="warn", category="sync", action="jellystat")
             for item_id, meta in library_map.items():
                 mapped_type = _media_type(meta.get("media_type"), "movie")
                 key = index.resolve(
@@ -1138,6 +1142,9 @@ def _run_sync(auto_delete: bool = False) -> None:
                 watchers.setdefault(user, {"user": user, "plays": 0, "last_watched_at": None})
                 watchers[user]["plays"] += 1
                 ts = event.get("watched_at")
+                if not ts:
+                    # Stops automatic delete (see is_stale_unwatched): the undated play could be recent.
+                    watchers[user]["untimed"] = True
                 if ts and (watchers[user]["last_watched_at"] or 0) < ts:
                     watchers[user]["last_watched_at"] = ts
                 if ts and (last_watched or 0) < ts:
@@ -1292,14 +1299,6 @@ def _run_sync(auto_delete: bool = False) -> None:
             message += f" · {unmatched:,} unmatched"
         finished_at = int(time.time())
         elapsed = _duration(finished_at - int(_job.get("started_at") or finished_at))
-        _set_job(
-            status="idle",
-            message=message,
-            step="",
-            current=0,
-            total=0,
-            finished_at=finished_at,
-        )
         summary = f"{len(records):,} titles, {watched:,} watched"
         if unmatched:
             summary += f", {unmatched:,} unmatched"
@@ -1315,10 +1314,13 @@ def _run_sync(auto_delete: bool = False) -> None:
             },
         )
         if auto_delete:
+            # Still "running" while deleting, so manual cleanup and a second sync stay out.
+            _progress("Removing stale titles…", step="cleanup")
             run_auto_delete(history_health)
+        _set_job(status="idle", message=message, step="", current=0, total=0, finished_at=int(time.time()))
         warm_cache()
     except Exception as exc:
-        _set_job(status="error", message=str(exc), step="", current=0, total=0, finished_at=int(time.time()))
+        _set_job(status="error", message=redact(exc), step="", current=0, total=0, finished_at=int(time.time()))
         add_log(f"Sync failed: {exc}", level="error", category="sync", action="error")
 
 
@@ -1414,6 +1416,9 @@ def run_auto_delete(history: dict[str, Any] | None = None) -> dict[str, Any]:
     failed = 0
     freed = 0
     for item in candidates:
+        # Read again: deleting takes a while, and a title may have been whitelisted since.
+        if is_protected(item["title"], item["media_type"], item["tmdb_id"]):
+            continue
         try:
             delete_item(
                 item,

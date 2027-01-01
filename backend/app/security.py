@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hmac
 import re
 import threading
 import time
@@ -33,8 +34,8 @@ SECURITY_HEADERS = {
     "Permissions-Policy": "accelerometer=(), camera=(), geolocation=(), gyroscope=(), microphone=(), payment=(), usb=()",
 }
 
-# Inline styles are used for the sync progress bar width, and the fonts come from
-# Google Fonts, so those two sources have to stay allowed.
+# Inline styles are used for the sync progress bar width, so they have to stay allowed.
+# Fonts are the system's own: the UI loads nothing from another origin.
 CONTENT_SECURITY_POLICY = "; ".join(
     [
         "default-src 'self'",
@@ -44,8 +45,8 @@ CONTENT_SECURITY_POLICY = "; ".join(
         "form-action 'self'",
         "img-src 'self' data:",
         "script-src 'self'",
-        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
-        "font-src 'self' https://fonts.gstatic.com",
+        "style-src 'self' 'unsafe-inline'",
+        "font-src 'self'",
         "connect-src 'self'",
     ]
 )
@@ -70,6 +71,11 @@ def _configured_secrets() -> list[str]:
         if value and len(value) >= 8:
             values.add(value)
     return sorted(values, key=len, reverse=True)
+
+
+def same(left: str, right: str) -> bool:
+    """Constant-time string compare. compare_digest raises on non-ASCII str, so compare bytes."""
+    return hmac.compare_digest(left.encode("utf-8", "surrogatepass"), right.encode("utf-8", "surrogatepass"))
 
 
 def redact(value: Any) -> str:
@@ -117,16 +123,22 @@ class LoginThrottle:
                 return 0
             return max(1, int(until - now))
 
-    def record_failure(self, key: str) -> int:
+    def attempt(self, key: str) -> int:
+        """Count an attempt before it is checked, so parallel guesses cannot all get
+        in ahead of the first failure. Returns the seconds to wait, or 0 to go ahead;
+        record_success clears the count."""
         now = time.time()
         with self._lock:
+            until = self._locked_until.get(key, 0)
+            if until > now:
+                return max(1, int(until - now))
+            self._locked_until.pop(key, None)
             recent = self._prune(key, now)
             recent.append(now)
             self._failures[key] = recent
             if len(recent) >= self.max_attempts:
                 self._locked_until[key] = now + self.lockout_seconds
                 self._failures.pop(key, None)
-                return self.lockout_seconds
         return 0
 
     def record_success(self, key: str) -> None:

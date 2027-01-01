@@ -21,6 +21,7 @@ import jwt
 from fastapi import Request
 
 from .config import env_flag, env_value
+from .security import same
 
 STATE_COOKIE = "cleanarr_oidc"
 STATE_COOKIE_PATH = "/api/auth/oidc"
@@ -218,7 +219,7 @@ def unpack_state(token: str | None) -> dict[str, Any] | None:
         return None
     body, sig = token.rsplit(".", 1)
     expected = hmac.new(_state_key(), body.encode(), hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(expected, sig):
+    if not same(expected, sig):
         return None
     try:
         values = json.loads(_unb64(body))
@@ -300,7 +301,7 @@ def verify_id_token(token: str, nonce: str) -> dict[str, Any]:
     audience = claims.get("aud")
     if isinstance(audience, list) and len(audience) > 1 and claims.get("azp") != client_id():
         raise OIDCError("token", "ID token was issued to a different client")
-    if not hmac.compare_digest(str(claims.get("nonce") or ""), nonce):
+    if not same(str(claims.get("nonce") or ""), nonce):
         raise OIDCError("token", "ID token nonce does not match")
     return claims
 
@@ -322,7 +323,10 @@ def identity(claims: dict[str, Any]) -> tuple[str, list[str], list[str]]:
     """Display name, the names it can be allowed by, and its groups (lowercased)."""
     raw = str(claims.get("preferred_username") or claims.get("email") or claims.get("name") or claims["sub"])
     username = "".join(ch for ch in raw if ch.isprintable()).strip()[:MAX_USERNAME] or str(claims["sub"])[:MAX_USERNAME]
-    names = {str(claims[key]).strip().lower() for key in ("preferred_username", "email", "sub") if claims.get(key)}
+    # An address the provider says is unverified may be anyone's, so it cannot satisfy the allow list.
+    unverified = str(claims.get("email_verified")).lower() == "false"
+    trusted = ("preferred_username", "sub") if unverified else ("preferred_username", "email", "sub")
+    names = {str(claims[key]).strip().lower() for key in trusted if claims.get(key)}
     raw_groups = claims.get("groups") or []
     if isinstance(raw_groups, str):
         raw_groups = [raw_groups]
@@ -347,7 +351,7 @@ def complete(request: Request, params: dict[str, str], cookie: str | None) -> st
     saved = unpack_state(cookie)
     if not saved:
         raise OIDCError("state", "Sign-in expired or was started in another browser")
-    if not hmac.compare_digest(str(params.get("state") or ""), str(saved.get("state") or "")):
+    if not same(str(params.get("state") or ""), str(saved.get("state") or "")):
         raise OIDCError("state", "State does not match")
     code = params.get("code") or ""
     if not code:
@@ -357,5 +361,6 @@ def complete(request: Request, params: dict[str, str], cookie: str | None) -> st
     claims = verify_id_token(tokens["id_token"], saved["nonce"])
     if not claims.get("groups") or not claims.get("preferred_username"):
         extra = _userinfo(doc, tokens.get("access_token") or "", claims["sub"])
-        claims = {**extra, **{key: value for key, value in claims.items() if value}}
+        # Empty ID token claims give way to userinfo; an explicit False (email_verified) stays.
+        claims = {**extra, **{key: value for key, value in claims.items() if value or value is False}}
     return authorize(claims)

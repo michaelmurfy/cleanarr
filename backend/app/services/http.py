@@ -62,10 +62,18 @@ def _request(
         return response
 
 
+def _failure(url: str, response: httpx2.Response, detail: str = "") -> ServiceError:
+    status = response.status_code
+    # A redirect we would not follow is not an answer: read as success, an empty
+    # history looks like "never watched" and a DELETE that never happened looks done.
+    hint = " (redirect not followed; use the final address as the service URL)" if 300 <= status < 400 else ""
+    return ServiceError("http", f"{url} returned {status}{hint}{detail}", status)
+
+
 def json_get(url: str, headers: dict[str, str] | None = None, params: dict[str, Any] | None = None) -> Any:
     response = _request("GET", url, headers=headers, params=params)
-    if response.status_code >= 400:
-        raise ServiceError("http", f"{url} returned {response.status_code}", response.status_code)
+    if response.status_code >= 300:
+        raise _failure(url, response)
     if not response.content:
         return None
     return response.json()
@@ -79,9 +87,8 @@ def json_request(
     json: Any = None,
 ) -> Any:
     response = _request(method, url, headers=headers, params=params, json=json)
-    if response.status_code >= 400:
-        snippet = (response.text or "")[:240]
-        raise ServiceError("http", f"{url} returned {response.status_code}: {snippet}", response.status_code)
+    if response.status_code >= 300:
+        raise _failure(url, response, f": {(response.text or '')[:240]}")
     if response.status_code == 204 or not response.content:
         return None
     try:

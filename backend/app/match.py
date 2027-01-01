@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any
 
 ARTICLES = ("the", "a", "an")
@@ -64,6 +66,48 @@ def normalize(title: str) -> str:
     value = _NON_WORD_RE.sub(" ", value)
     value = _UNDERSCORE_RE.sub(" ", value)
     return re.sub(r"\s+", " ", value).strip()
+
+
+# U+0300-036F are the Latin/Greek/Cyrillic accents only; marks that belong to a
+# word in other scripts (kana voicing, Indic vowel signs) are left alone.
+_SEARCH_FOLD = dict.fromkeys(range(0x300, 0x370)) | str.maketrans(
+    {"ø": "o", "ł": "l", "đ": "d", "æ": "ae", "œ": "oe", "&": " and "}
+)
+
+
+@lru_cache(maxsize=32768)
+def _search_words(text: str) -> tuple[tuple[str, ...], ...]:
+    """Folded words of `text`, grouped by the whitespace-separated chunk they came from."""
+    folded = unicodedata.normalize("NFKD", text.casefold()).translate(_SEARCH_FOLD)
+    chunks = []
+    for chunk in unicodedata.normalize("NFC", folded).split():
+        # Letters, marks and numbers make words; everything else separates them.
+        words = "".join(c if unicodedata.category(c)[0] in "LMN" else " " for c in chunk).split()
+        if words:
+            chunks.append(tuple(words))
+    return tuple(chunks)
+
+
+def matches_search(query: str, *fields: Any, year: Any = None) -> bool:
+    """Every word of `query` appears somewhere in `fields`, in any order.
+
+    Accents, case and punctuation are ignored. A word may also be the item's year.
+    Unlike `normalize`, nothing is dropped: years and articles stay searchable.
+    """
+    texts = [str(field or "") for field in fields]
+    words = [word for chunk in _search_words(query) for word in chunk]
+    if not words:
+        # Only punctuation typed ("?"): match it literally.
+        literal = query.strip().casefold()
+        return any(literal in text.casefold() for text in texts)
+    haystack = []
+    for text in texts:
+        for chunk in _search_words(text):
+            haystack.extend(chunk)
+            if len(chunk) > 1:
+                haystack.append("".join(chunk))  # "Spider-Man" is also "spiderman"
+    joined = " ".join(haystack)
+    return all(word in joined or (year and word == str(year)) for word in words)
 
 
 def bare(title: str) -> str:

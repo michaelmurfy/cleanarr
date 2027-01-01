@@ -5,6 +5,7 @@ from typing import Any
 
 from fastapi import HTTPException
 
+from .actions import WHITELIST_TEXT_MAX
 from .config import APP_SETTING_KEYS, hide_env_settings, locked_setting_keys
 from .db import connect, get_setting, ignore_key, set_setting
 from .services.clients import KEYS, prune_env_overridden_settings
@@ -130,9 +131,11 @@ def _as_str(value: Any, *, max_len: int = 2000) -> str:
 
 def _as_int(value: Any, default: int = 0) -> int:
     try:
-        return int(value)
-    except (TypeError, ValueError):
+        number = int(value)
+    except (TypeError, ValueError, OverflowError):
         return default
+    # Anything SQLite cannot store would fail halfway through writing.
+    return number if -(2**63) <= number < 2**63 else default
 
 
 def _clear_writable_settings() -> int:
@@ -152,12 +155,15 @@ def _clear_writable_settings() -> int:
     return cleared
 
 
-def _apply_settings(raw: Any) -> dict[str, int]:
+def _apply_settings(raw: Any, write: bool = True) -> dict[str, int]:
     """Replace writable settings with the backup snapshot (no merge leftovers)."""
-    if raw is None:
-        raw = {}
     if not isinstance(raw, dict):
         raise HTTPException(400, "settings must be an object")
+    if not write:
+        for key, value in raw.items():
+            if str(key) in ALLOWED_SETTING_KEYS:
+                _as_str(value, max_len=4000)
+        return {}
     locked = locked_setting_keys()
     hide = hide_env_settings()
     cleared = _clear_writable_settings()
@@ -194,9 +200,7 @@ def _apply_settings(raw: Any) -> dict[str, int]:
     return {"applied": applied, "skipped": skipped, "cleared": cleared}
 
 
-def _replace_whitelist(rows: Any) -> int:
-    if rows is None:
-        rows = []
+def _replace_whitelist(rows: Any, write: bool = True) -> int:
     if not isinstance(rows, list):
         raise HTTPException(400, "whitelist must be a list")
     if len(rows) > 5000:
@@ -206,7 +210,7 @@ def _replace_whitelist(rows: Any) -> int:
     for row in rows:
         if not isinstance(row, dict):
             raise HTTPException(400, "Invalid whitelist row")
-        pattern = _as_str(row.get("pattern"), max_len=500)
+        pattern = _as_str(row.get("pattern"), max_len=WHITELIST_TEXT_MAX)
         if not pattern:
             continue
         match_type = _as_str(row.get("match_type") or "title", max_len=20)
@@ -221,10 +225,12 @@ def _replace_whitelist(rows: Any) -> int:
                 media_type,
                 _as_int(row.get("tmdb_id")),
                 pattern,
-                _as_str(row.get("note"), max_len=500),
+                _as_str(row.get("note"), max_len=WHITELIST_TEXT_MAX),
                 _as_int(row.get("created_at"), now) or now,
             )
         )
+    if not write:
+        return len(prepared)
     with connect() as conn:
         conn.execute("DELETE FROM whitelist")
         conn.executemany(
@@ -237,9 +243,7 @@ def _replace_whitelist(rows: Any) -> int:
     return len(prepared)
 
 
-def _replace_unmatched_ignored(rows: Any) -> int:
-    if rows is None:
-        rows = []
+def _replace_unmatched_ignored(rows: Any, write: bool = True) -> int:
     if not isinstance(rows, list):
         raise HTTPException(400, "unmatched_ignored must be a list")
     if len(rows) > 20000:
@@ -253,8 +257,8 @@ def _replace_unmatched_ignored(rows: Any) -> int:
         key = ignore_key(
             _as_str(row.get("kind"), max_len=80),
             _as_str(row.get("media_type"), max_len=20),
-            row.get("tmdb_id"),
-            row.get("tvdb_id"),
+            _as_int(row.get("tmdb_id")),
+            _as_int(row.get("tvdb_id")),
             _as_str(row.get("title_key") or row.get("title"), max_len=500),
         )
         if key in seen:
@@ -268,6 +272,8 @@ def _replace_unmatched_ignored(rows: Any) -> int:
                 _as_int(row.get("created_at"), now) or now,
             )
         )
+    if not write:
+        return len(prepared)
     with connect() as conn:
         conn.execute("DELETE FROM unmatched_ignored")
         conn.executemany(
@@ -281,9 +287,7 @@ def _replace_unmatched_ignored(rows: Any) -> int:
     return len(prepared)
 
 
-def _replace_match_decisions(rows: Any) -> int:
-    if rows is None:
-        rows = []
+def _replace_match_decisions(rows: Any, write: bool = True) -> int:
     if not isinstance(rows, list):
         raise HTTPException(400, "match_decisions must be a list")
     if len(rows) > 20000:
@@ -320,6 +324,8 @@ def _replace_match_decisions(rows: Any) -> int:
                 _as_int(row.get("created_at"), now) or now,
             )
         )
+    if not write:
+        return len(prepared)
     with connect() as conn:
         conn.execute("DELETE FROM match_ignored")
         conn.executemany(
@@ -346,20 +352,31 @@ def apply_backup(payload: Any) -> dict[str, Any]:
     if version != BACKUP_VERSION:
         raise HTTPException(400, f"Unsupported backup version {version}")
 
-    # Full replace: wipe writable config first, then write the backup snapshot.
-    settings_stats = _apply_settings(payload.get("settings"))
+    # Each section in the file replaces what is stored; a section it leaves out stays as it is.
+    sections = {
+        name: apply
+        for name, apply in (
+            ("settings", _apply_settings),
+            ("whitelist", _replace_whitelist),
+            ("unmatched_ignored", _replace_unmatched_ignored),
+            ("match_decisions", _replace_match_decisions),
+        )
+        if payload.get(name) is not None
+    }
+    # Validate every section before writing any of them.
+    for name, apply in sections.items():
+        apply(payload[name], write=False)
+    done = {name: apply(payload[name]) for name, apply in sections.items()}
+    settings_stats = done.get("settings") or {"applied": 0, "skipped": 0, "cleared": 0}
     # If .env defines a key, drop any DB copy restore just wrote or left behind.
     pruned = prune_env_overridden_settings()
-    whitelist_count = _replace_whitelist(payload.get("whitelist"))
-    ignored_count = _replace_unmatched_ignored(payload.get("unmatched_ignored"))
-    decisions_count = _replace_match_decisions(payload.get("match_decisions"))
     return {
         "ok": True,
         "settings_applied": settings_stats["applied"],
         "settings_skipped": settings_stats["skipped"],
         "settings_cleared": settings_stats["cleared"],
         "settings_pruned": pruned,
-        "whitelist": whitelist_count,
-        "unmatched_ignored": ignored_count,
-        "match_decisions": decisions_count,
+        "whitelist": done.get("whitelist", 0),
+        "unmatched_ignored": done.get("unmatched_ignored", 0),
+        "match_decisions": done.get("match_decisions", 0),
     }
