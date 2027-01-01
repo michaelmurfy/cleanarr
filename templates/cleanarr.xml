@@ -17,6 +17,10 @@
   <ExtraSearchTerms>radarr sonarr seerr overseerr jellyseerr tautulli jellyfin plex emby tracearr jellystat disk cleanup unwatched</ExtraSearchTerms>
   <Requires>A Radarr or Sonarr library, plus Tautulli, Tracearr, or Jellystat for watch history. Seerr is optional.</Requires>
   <Changes><![CDATA[
+## 2027.0101.0
+- Merge pull request #62 from michaelmurfy/dependabot/pip/backend/httpx2-2.18.2 (5be5182)
+- Bump httpx2 from 2.18.1 to 2.18.2 in /backend (1542547)
+
 ## 2026.1221.4
 - fix(sync): Jellystat truncation, Seerr blocklist errors and play dedup; backend coverage 60% -> 90% (fd693ae)
 - fix(sync): Tracearr history no longer fails every sync (86eb7f0)
@@ -157,7 +161,7 @@
 - Merge pull request #24 from michaelmurfy/cursor/whitelist-mobile-search-e050 (bf3b177)
 - Fix Whitelist page overflow and native text-selection on mobile cards (76fc5fa)
 ]]></Changes>
-  <Date>2026-12-21</Date>
+  <Date>2027-01-01</Date>
   <License>MIT</License>
   <Config Name="Web UI" Target="7585" Default="7585" Mode="tcp" Description="Container port for the Cleanarr web UI." Type="Port" Display="always" Required="true" Mask="false">7585</Config>
   <Config Name="Appdata" Target="/data" Default="/mnt/user/appdata/cleanarr" Mode="rw" Description="Database, poster cache, and the generated session secret." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/cleanarr</Config>
